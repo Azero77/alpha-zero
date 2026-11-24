@@ -16,9 +16,11 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
 
         InstanceState(x => x.CurrentState);
 
-        // Both Library and Payments revocation events are mapped by thin consumers into this
-        // one Courses-owned command, which is the saga's single start message. Correlating on
-        // the cause's audit reference makes redelivery of the same cause a successful no-op.
+        // design.md §8 / requirement.md §6.2: Payments never sends Courses commands directly;
+        // both origins' events are mapped by thin Courses consumers onto this one command.
+        // Keeping it as the saga's single start seam avoids two independent revocation flows
+        // and a new Courses-owned bus event. Correlating on the cause's audit reference makes
+        // redelivery of the same cause a successful no-op.
         Event(() => RevocationRequested, x => x.CorrelateById(context => context.Message.Cause.AuditReference));
         Event(() => EnrollmentRevoked, x => x.CorrelateById(context => context.Message.CorrelationId));
         Event(() => RoleRemoved, x => x.CorrelateById(context => context.Message.CorrelationId));

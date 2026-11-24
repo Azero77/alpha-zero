@@ -147,6 +147,7 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         configurator.AddSagaStateMachine<CourseRevocationSaga, CourseRevocationState>().InMemoryRepository();
         configurator.AddConsumer<RevokeForwarder>();
         configurator.AddConsumer<RemoveRoleForwarder>();
+        configurator.AddConsumer<RevocationFailureRecorder>();
     }
 
     [Fact]
@@ -266,6 +267,33 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == message.Cause.AuditReference));
         Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == message.Cause.AuditReference && c.UserId == message.UserId && c.CourseId == courseId);
+    }
+
+    [Fact]
+    public async Task Saga_Should_Finalize_WhenEnrollmentIsAlreadyInactive()
+    {
+        // The real revoke consumer reports NotFound/already-inactive as success (no failure
+        // event). The harness forwarders model that no-op result here.
+        Recorder.SimulateAlreadyInactiveRevoke = true;
+
+        var tenantId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+        var message = RevokedEvent(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), tenantId, courseId);
+
+        await Harness.Bus.Publish(message);
+
+        (await MachineHarness().Exists(
+                x => x.SourceType == "AccessCode" && x.RevokedAt != null && x.UnauthorizedAt != null,
+                Machine.Final, TestStateTimeout))
+            .Should().Contain(message.Cause.AuditReference,
+                "an idempotent revoke of an already-inactive enrollment must complete the saga");
+
+        await WaitUntilAsync(() => Recorder.Received<RemoveStudentRoleFromSagaCommand>()
+            .Any(c => c.CorrelationId == message.Cause.AuditReference));
+        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+            c.CorrelationId == message.Cause.AuditReference && c.UserId == message.UserId && c.CourseId == courseId);
+        Recorder.Received<StudentEnrollmentRevocationFailedEvent>().Should().BeEmpty();
+        Recorder.Received<StudentRoleRemovalFailedEvent>().Should().BeEmpty();
     }
 
     [Fact]

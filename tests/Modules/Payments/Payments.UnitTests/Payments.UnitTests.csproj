@@ -18,6 +18,8 @@
     <ProjectReference Include="../../../../src/alphazero-api/Modules/Payments/Domain/Domain.csproj" />
     <ProjectReference Include="../../../../src/alphazero-api/Modules/Payments/IntegrationEvents/IntegrationEvents.csproj" />
     <ProjectReference Include="../../../../src/alphazero-api/Modules/Payments/Application/Application.csproj" />
+    <ProjectReference Include="../../../../src/alphazero-api/Modules/Payments/Infrastructure/Infrastructure.csproj" />
+    <ProjectReference Include="../../../../src/alphazero-api/Modules/Payments/Presentation/Presentation.csproj" />
   </ItemGroup>
 
   <ItemGroup>

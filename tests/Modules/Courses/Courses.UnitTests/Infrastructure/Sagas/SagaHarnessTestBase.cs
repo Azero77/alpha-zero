@@ -117,6 +117,12 @@ public class ForwarderRecorder
 {
     private readonly ConcurrentDictionary<Type, ConcurrentDictionary<Guid, List<object>>> _received = new();
 
+    /// <summary>
+    /// When set, the revoke/role-removal forwarders report success as the real consumers do
+    /// for an already-inactive enrollment (NotFound is an idempotent no-op, not a failure).
+    /// </summary>
+    public bool SimulateAlreadyInactiveRevoke { get; set; }
+
     public void Reset() => _received.Clear();
 
     public void Record(Type consumerType, Guid correlationId, object message)
@@ -162,7 +168,7 @@ public abstract class ForwarderBase<TCommand> : IConsumer<TCommand>
 
     protected ForwarderBase(ForwarderRecorder recorder) => _recorder = recorder;
 
-    public Task Consume(ConsumeContext<TCommand> context)
+    public virtual Task Consume(ConsumeContext<TCommand> context)
     {
         _recorder.Record(typeof(TCommand), GetCorrelationId(context.Message), context.Message);
         return Task.CompletedTask;
@@ -187,18 +193,57 @@ public class AssignRoleForwarder : ForwarderBase<AssignStudentRoleFromSagaComman
     protected override Guid GetCorrelationId(AssignStudentRoleFromSagaCommand message) => message.CorrelationId;
 }
 
-/// <summary>Simulates RevokeStudentEnrollmentFromSagaConsumer.</summary>
+/// <summary>Simulates RevokeStudentEnrollmentFromSagaConsumer, including its idempotent no-op path.</summary>
 public class RevokeForwarder : ForwarderBase<RevokeStudentEnrollmentFromSagaCommand>
 {
-    public RevokeForwarder(ForwarderRecorder recorder) : base(recorder) { }
+    private readonly ForwarderRecorder _recorder;
+
+    public RevokeForwarder(ForwarderRecorder recorder) : base(recorder) => _recorder = recorder;
 
     protected override Guid GetCorrelationId(RevokeStudentEnrollmentFromSagaCommand message) => message.CorrelationId;
+
+    public override async Task Consume(ConsumeContext<RevokeStudentEnrollmentFromSagaCommand> context)
+    {
+        await base.Consume(context);
+        if (_recorder.SimulateAlreadyInactiveRevoke)
+            await context.Publish(new StudentEnrollmentRevokedFromSagaEvent(context.Message.CorrelationId));
+    }
 }
 
 /// <summary>Simulates the Identity role-removal consumer.</summary>
 public class RemoveRoleForwarder : ForwarderBase<RemoveStudentRoleFromSagaCommand>
 {
-    public RemoveRoleForwarder(ForwarderRecorder recorder) : base(recorder) { }
+    private readonly ForwarderRecorder _recorder;
+
+    public RemoveRoleForwarder(ForwarderRecorder recorder) : base(recorder) => _recorder = recorder;
 
     protected override Guid GetCorrelationId(RemoveStudentRoleFromSagaCommand message) => message.CorrelationId;
+
+    public override async Task Consume(ConsumeContext<RemoveStudentRoleFromSagaCommand> context)
+    {
+        await base.Consume(context);
+        if (_recorder.SimulateAlreadyInactiveRevoke)
+            await context.Publish(new StudentRoleRemovedFromSagaEvent(context.Message.CorrelationId));
+    }
+}
+
+/// <summary>Records saga failure events so the idempotent path can assert none were published.</summary>
+public class RevocationFailureRecorder :
+    IConsumer<StudentEnrollmentRevocationFailedEvent>, IConsumer<StudentRoleRemovalFailedEvent>
+{
+    private readonly ForwarderRecorder _recorder;
+
+    public RevocationFailureRecorder(ForwarderRecorder recorder) => _recorder = recorder;
+
+    public Task Consume(ConsumeContext<StudentEnrollmentRevocationFailedEvent> context)
+    {
+        _recorder.Record(typeof(StudentEnrollmentRevocationFailedEvent), context.Message.CorrelationId, context.Message);
+        return Task.CompletedTask;
+    }
+
+    public Task Consume(ConsumeContext<StudentRoleRemovalFailedEvent> context)
+    {
+        _recorder.Record(typeof(StudentRoleRemovalFailedEvent), context.Message.CorrelationId, context.Message);
+        return Task.CompletedTask;
+    }
 }
