@@ -26,7 +26,8 @@ public class ProvisionAccessCodeCommandHandlerTests : IDisposable
     private readonly ICoursePlanPrincipalService _planPrincipalService = Substitute.For<ICoursePlanPrincipalService>();
     private readonly ISender _mediator = Substitute.For<ISender>();
     private readonly CoursePlanSelector _planSelector = new();
-    private readonly ILogger<ProvisionAccessCodeCommandHandler> _logger = Substitute.For<ILogger<ProvisionAccessCodeCommandHandler>>();
+    private readonly ILogger<AlphaZero.Modules.Courses.Application.Enrollments.Commands.GrantCourseAccess.GrantCourseAccessCommandHandler> _logger =
+        Substitute.For<ILogger<AlphaZero.Modules.Courses.Application.Enrollments.Commands.GrantCourseAccess.GrantCourseAccessCommandHandler>>();
     private readonly ProvisionAccessCodeCommandHandler _handler;
     private readonly AppDbContext _dbContext;
     private readonly IFailedProvisioningRecordRepository _failedProvisioningRepository;
@@ -150,7 +151,8 @@ public class ProvisionAccessCodeCommandHandlerTests : IDisposable
         failedRecords.Should().ContainSingle();
         var record = failedRecords.First();
         record.TenantId.Should().Be(TenantId);
-        record.AccessCodeId.Should().Be(AccessCodeId);
+        record.SourceId.Should().Be(AccessCodeId);
+        record.SourceType.Should().Be(CourseAccessSourceType.AccessCode);
         record.UserId.Should().Be(UserId);
         record.Status.Should().Be(ProvisioningStatus.Failed);
         record.FailureReason.Should().Contain("Invalid or malformed target resource ARN");

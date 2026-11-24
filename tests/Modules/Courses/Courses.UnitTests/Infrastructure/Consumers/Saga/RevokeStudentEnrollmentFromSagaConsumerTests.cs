@@ -71,9 +71,9 @@ public class RevokeStudentEnrollmentFromSagaConsumerTests
     }
 
     [Fact]
-    public async Task Consume_Should_PublishRevocationFailedEvent_WhenEnrollmentNotFound()
+    public async Task Consume_Should_PublishRevokedEvent_WhenEnrollmentNotFound()
     {
-        // Arrange
+        // Arrange: repeated or stale revocation has no enrollment to deactivate.
         var command = NewCommand();
         _contextMock.Setup(x => x.Message).Returns(command);
         _coursesModuleMock
@@ -83,7 +83,8 @@ public class RevokeStudentEnrollmentFromSagaConsumerTests
         // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert
-        _contextMock.Verify(x => x.Publish(It.Is<StudentEnrollmentRevocationFailedEvent>(e => e.CorrelationId == command.CorrelationId), It.IsAny<CancellationToken>()), Times.Once);
+        // Assert: already-inactive access is a successful no-op, not a failed saga.
+        _contextMock.Verify(x => x.Publish(It.Is<StudentEnrollmentRevokedFromSagaEvent>(e => e.CorrelationId == command.CorrelationId), It.IsAny<CancellationToken>()), Times.Once);
+        _contextMock.Verify(x => x.Publish(It.IsAny<StudentEnrollmentRevocationFailedEvent>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 }

@@ -1,5 +1,5 @@
+using AlphaZero.Modules.Courses.Application.Enrollments.Commands.RevokeCourseAccess;
 using AlphaZero.Modules.Courses.IntegrationEvents;
-using AlphaZero.Modules.Library.IntegrationEvents;
 using AlphaZero.Shared.Domain;
 using MassTransit;
 using Microsoft.Extensions.Logging;
@@ -16,27 +16,37 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
 
         InstanceState(x => x.CurrentState);
 
-        Event(() => AccessCodeRevoked, x => x.CorrelateById(context => context.Message.EventId));
+        // Both Library and Payments revocation events are mapped by thin consumers into this
+        // one Courses-owned command, which is the saga's single start message. Correlating on
+        // the cause's audit reference makes redelivery of the same cause a successful no-op.
+        Event(() => RevocationRequested, x => x.CorrelateById(context => context.Message.Cause.AuditReference));
         Event(() => EnrollmentRevoked, x => x.CorrelateById(context => context.Message.CorrelationId));
         Event(() => RoleRemoved, x => x.CorrelateById(context => context.Message.CorrelationId));
 
         Initially(
-            When(AccessCodeRevoked)
+            When(RevocationRequested)
                 .Then(context =>
                 {
-                    context.Saga.UserId = context.Message.UserId;
-                    context.Saga.AccessCodeId = context.Message.AccessCodeId;
-                    context.Saga.ResourceArn = context.Message.Resource.ToString();
+                    var msg = context.Message;
+                    context.Saga.TenantId = msg.TenantId;
+                    context.Saga.SourceType = msg.SourceType;
+                    context.Saga.SourceId = msg.SourceId;
+                    context.Saga.UserId = msg.UserId;
+                    context.Saga.ResourceArn = msg.TargetResourceArn;
+                    context.Saga.CauseType = msg.Cause.CauseType;
+                    context.Saga.CauseId = msg.Cause.CauseId;
+                    context.Saga.AuditReference = msg.Cause.AuditReference;
                     context.Saga.CreatedAt = DateTime.UtcNow;
-                    
-                    _logger.LogWarning("Course Revocation Saga Started for Access Code {AccessCode} and User {UserId}", 
-                        context.Message.AccessCodeId, context.Message.UserId);
+
+                    _logger.LogWarning(
+                        "Course Revocation Saga Started for {SourceType} {SourceId}, User {UserId}, Cause {CauseType}",
+                        msg.SourceType, msg.SourceId, msg.UserId, msg.Cause.CauseType);
                 })
                 .TransitionTo(RevokingEnrollment)
                 .Send(context => new RevokeStudentEnrollmentFromSagaCommand(
                     context.Saga.CorrelationId,
                     context.Saga.UserId,
-                    context.Message.Resource.GetCourseId()))
+                    ExtractCourseId(context.Saga.ResourceArn)))
         );
 
         During(RevokingEnrollment,
@@ -50,7 +60,7 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
                 .Send(context => new RemoveStudentRoleFromSagaCommand(
                     context.Saga.CorrelationId,
                     context.Saga.UserId,
-                    AlphaZero.Shared.Domain.ResourceArn.Create(context.Saga.ResourceArn).Value))
+                    ResourceArn.Create(context.Saga.ResourceArn).Value))
         );
 
         During(RemovingAuthorization,
@@ -82,11 +92,20 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
         );
     }
 
+    private static Guid ExtractCourseId(string arnString)
+    {
+        if (string.IsNullOrWhiteSpace(arnString))
+            return Guid.Empty;
+
+        var arn = ResourceArn.Create(arnString);
+        return arn.IsError ? Guid.Empty : arn.Value.ExtractCourseId() ?? Guid.Empty;
+    }
+
     public State RevokingEnrollment { get; private set; } = null!;
     public State RemovingAuthorization { get; private set; } = null!;
     public State Failed { get; private set; } = null!;
 
-    public Event<AccessCodeRevokedIntegrationEvent> AccessCodeRevoked { get; private set; } = null!;
+    public Event<RevokeCourseAccessCommand> RevocationRequested { get; private set; } = null!;
     public Event<StudentEnrollmentRevokedFromSagaEvent> EnrollmentRevoked { get; private set; } = null!;
     public Event<StudentRoleRemovedFromSagaEvent> RoleRemoved { get; private set; } = null!;
     public Event<StudentEnrollmentRevocationFailedEvent> StudentEnrollmentRevocationFailed { get; private set; } = null!;

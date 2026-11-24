@@ -1,4 +1,5 @@
-using AlphaZero.Modules.Library.IntegrationEvents;
+using AlphaZero.Modules.Courses.Application.Enrollments.Commands.RevokeCourseAccess;
+using AlphaZero.Modules.Courses.Domain.Aggregates.Enrollments;
 using AlphaZero.Modules.Courses.Infrastructure.Persistance;
 using AlphaZero.Modules.Courses.Infrastructure.Sagas.CourseRedemption;
 using AlphaZero.Modules.Courses.Infrastructure.Sagas.CourseRevocation;
@@ -162,14 +163,14 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
 
         // Assert
         (await MachineHarness().Exists(
-                x => x.UserId == userId && x.AccessCodeId == command.AccessCodeId,
+                x => x.UserId == userId && x.SourceId == command.SourceId && x.SourceType == "AccessCode",
                 Machine.RevokingEnrollment, TestStateTimeout))
-            .Should().Contain(command.EventId, "the saga must reach RevokingEnrollment with the revoke payload persisted");
+            .Should().Contain(command.Cause.AuditReference, "the saga must reach RevokingEnrollment with the revoke payload persisted");
 
-        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.EventId));
+        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
         var received = Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>();
         received.Should().ContainSingle().Which.Should().Match<RevokeStudentEnrollmentFromSagaCommand>(c =>
-            c.CorrelationId == command.EventId && c.UserId == userId && c.CourseId == courseId);
+            c.CorrelationId == command.Cause.AuditReference && c.UserId == userId && c.CourseId == courseId);
     }
 
     [Fact]
@@ -181,23 +182,23 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         // Act: revoke -> enrollment revoked -> role removed (events published manually
         // so every intermediate state is deterministically observable)
         await Harness.Bus.Publish(command);
-        await MachineHarness().Exists(command.EventId, Machine.RevokingEnrollment, TestStateTimeout);
+        await MachineHarness().Exists(command.Cause.AuditReference, Machine.RevokingEnrollment, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentEnrollmentRevokedFromSagaEvent(command.EventId));
-        await MachineHarness().Exists(command.EventId, Machine.RemovingAuthorization, TestStateTimeout);
+        await Harness.Bus.Publish(new StudentEnrollmentRevokedFromSagaEvent(command.Cause.AuditReference));
+        await MachineHarness().Exists(command.Cause.AuditReference, Machine.RemovingAuthorization, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentRoleRemovedFromSagaEvent(command.EventId));
+        await Harness.Bus.Publish(new StudentRoleRemovedFromSagaEvent(command.Cause.AuditReference));
 
         // Assert: the machine reached Final with all three timestamps recorded
         // (note: CourseRevocationSaga.Finalize() only transitions to Final - the instance stays
         //  in the repository, which is flagged as a follow-up observation on the issue)
         (await MachineHarness().Exists(x => x.UnauthorizedAt != null, Machine.Final, TestStateTimeout))
-            .Should().Contain(command.EventId, "the finalized saga must carry the authorization-removal timestamp");
+            .Should().Contain(command.Cause.AuditReference, "the finalized saga must carry the authorization-removal timestamp");
 
-        await WaitUntilAsync(() => Recorder.Received<RemoveStudentRoleFromSagaCommand>().Any(c => c.CorrelationId == command.EventId));
+        await WaitUntilAsync(() => Recorder.Received<RemoveStudentRoleFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
         Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle();
         Recorder.Received<RemoveStudentRoleFromSagaCommand>().Should().ContainSingle(c =>
-            c.CorrelationId == command.EventId);
+            c.CorrelationId == command.Cause.AuditReference);
     }
 
     [Fact]
@@ -241,9 +242,51 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
             .Should().Contain(eventId, "the Failed state must carry the role-removal failure reason");
     }
 
-    private static AccessCodeRevokedIntegrationEvent RevokedEvent(
+    [Fact]
+    public async Task Saga_Should_StartFromPurchaseRevocation_WithSourceAwareState()
+    {
+        var tenantId = Guid.NewGuid();
+        var courseId = Guid.NewGuid();
+        var purchaseId = Guid.NewGuid();
+        var causeId = Guid.NewGuid();
+        var auditReference = Guid.NewGuid();
+        var message = new RevokeCourseAccessCommand(
+            purchaseId, "Purchase", Guid.NewGuid(), tenantId,
+            ResourceArn.ForCourse(tenantId, courseId).ToString(),
+            new AccessRevocationCause("Refund", causeId, auditReference));
+
+        await Harness.Bus.Publish(message);
+
+        (await MachineHarness().Exists(
+                x => x.TenantId == tenantId && x.SourceType == "Purchase" && x.SourceId == purchaseId
+                     && x.CauseType == "Refund" && x.CauseId == causeId && x.AuditReference == auditReference,
+                Machine.RevokingEnrollment, TestStateTimeout))
+            .Should().Contain(message.Cause.AuditReference);
+
+        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == message.Cause.AuditReference));
+        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+            c.CorrelationId == message.Cause.AuditReference && c.UserId == message.UserId && c.CourseId == courseId);
+    }
+
+    [Fact]
+    public async Task Saga_Should_TreatRedeliveredRevocationAsNoOp()
+    {
+        var message = RevokedEvent(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+
+        await Harness.Bus.Publish(message);
+        await MachineHarness().Exists(message.Cause.AuditReference, Machine.RevokingEnrollment, TestStateTimeout);
+        await Harness.Bus.Publish(message);
+        await Task.Delay(250);
+
+        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+            c.CorrelationId == message.Cause.AuditReference);
+    }
+
+    private static RevokeCourseAccessCommand RevokedEvent(
         Guid eventId, Guid accessCodeId, Guid userId, Guid tenantId, Guid courseId)
-        => new(eventId, accessCodeId, userId, ResourceArn.ForCourse(tenantId, courseId), DateTime.UtcNow);
+        => new(accessCodeId, "AccessCode", userId, tenantId,
+            ResourceArn.ForCourse(tenantId, courseId).ToString(),
+            new AccessRevocationCause("LibraryAccessCodeRevocation", accessCodeId, eventId));
 }
 /// <summary>
 /// EF store persistence round-trip for the saga state mapping: the same shape the
@@ -286,8 +329,10 @@ public class CourseSagaStatePersistenceTests
         {
             CorrelationId = correlationId,
             CurrentState = nameof(CourseRevocationSaga.RemovingAuthorization),
+            TenantId = Guid.NewGuid(),
+            SourceType = "AccessCode",
+            SourceId = Guid.NewGuid(),
             UserId = Guid.NewGuid(),
-            AccessCodeId = Guid.NewGuid(),
             ResourceArn = ResourceArn.ForCourse(Guid.NewGuid(), Guid.NewGuid()).ToString(),
             CreatedAt = DateTime.UtcNow,
             RevokedAt = DateTime.UtcNow,

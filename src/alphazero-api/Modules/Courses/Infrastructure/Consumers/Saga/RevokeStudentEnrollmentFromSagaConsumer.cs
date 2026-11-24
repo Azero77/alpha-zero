@@ -21,6 +21,14 @@ public class RevokeStudentEnrollmentFromSagaConsumer(ICoursesModule coursesModul
             EnrollmentPermissions.Deactivate);
         var result = await coursesModule.Send(command, systemContext, context.CancellationToken);
 
+        // Source-aware revocation is idempotent: no enrollment (or an already-inactive one)
+        // is a successful no-op, not a saga failure.
+        if (result.IsError && result.FirstError.Code == "Enrollment.NotFound")
+        {
+            await context.Publish(new StudentEnrollmentRevokedFromSagaEvent(context.Message.CorrelationId));
+            return;
+        }
+
         if (result.IsError)
         {
             logger.LogError("Saga Enrollment Revocation Failed for User {UserId} in Course {CourseId}. Error: {Errors}", 
