@@ -17,7 +17,7 @@ namespace AlphaZero.Modules.Courses.Application.Enrollments.Commands.GrantCourse
 /// <summary>
 /// Courses-owned source-aware access grant. Both Library (AccessCode) and Payments
 /// (Purchase) origins map their integration facts into this one command. All policy —
-/// ARN validation, plan selection, principal ensure, enrollment, failure parking — is
+/// ARN validation, plan selection, enrollment, failure parking — is
 /// owned here so callers stay thin adapters.
 /// Always completes with Success: a parked failure is the business outcome and must commit.
 /// </summary>
@@ -45,7 +45,6 @@ public class GrantCourseAccessCommandValidator : AbstractValidator<GrantCourseAc
 public class GrantCourseAccessProcessor(
     ICourseRepository courseRepository,
     IEnrollmentRepository enrollmentRepository,
-    ICoursePlanPrincipalService planPrincipalService,
     IFailedProvisioningRecordRepository failedProvisioningRepository,
     CoursePlanSelector planSelector,
     ISender mediator,
@@ -129,35 +128,19 @@ public class GrantCourseAccessProcessor(
         }
 
         var selectedPlan = planResult.Value;
+        var principalId = selectedPlan.PrincipalId;
 
-        // 5. Ensure principal in Identity via deterministic idempotent ensure-principal command
-        var mintResult = await planPrincipalService.EnsurePlanPrincipalAsync(
-            courseId.Value, selectedPlan.Id, tenantId, cancellationToken);
-
-        if (mintResult.IsError)
-        {
-            await ParkAsync(tenantId, sourceType, sourceId, userId, arnString,
-                $"Failed to ensure principal in Identity: {string.Join(", ", mintResult.Errors.Select(e => e.Description))}",
-                cancellationToken);
-            return Result.Success;
-        }
-
-        var principalId = mintResult.Value;
-
-        // 6. Create enrollment via nested command (fires EnrollmentCreated domain & integration events)
+        // 5. Create enrollment via nested command (fires EnrollmentCreated domain & integration events)
         var accessExpiresOn = selectedPlan.AccessWindowDays is { } windowDays
             ? DateTime.UtcNow.AddDays(windowDays)
             : (DateTime?)null;
-
-        var coursePlanPrincipalId = selectedPlan.AccessWindowDays is not null
-            ? principalId
-            : (Guid?)null;
 
         var enrollCommand = new EnrollInCourseCommand(
             userId,
             courseId.Value,
             accessExpiresOn,
-            coursePlanPrincipalId);
+            principalId,
+            selectedPlan.Id);
 
         var enrollResult = await mediator.Send(enrollCommand, cancellationToken);
 
@@ -179,7 +162,7 @@ public class GrantCourseAccessProcessor(
             return Result.Success;
         }
 
-        // 7. Mark successfully provisioned
+        // 6. Mark successfully provisioned
         if (existingRecord != null)
         {
             await failedProvisioningRepository.MarkProvisionedIfExistsAsync(tenantId, sourceType, sourceId, cancellationToken);
@@ -213,13 +196,12 @@ public class GrantCourseAccessProcessor(
 public sealed class GrantCourseAccessCommandHandler(
     ICourseRepository courseRepository,
     IEnrollmentRepository enrollmentRepository,
-    ICoursePlanPrincipalService planPrincipalService,
     IFailedProvisioningRecordRepository failedProvisioningRepository,
     CoursePlanSelector planSelector,
     ISender mediator,
     ILogger<GrantCourseAccessCommandHandler> logger)
     : GrantCourseAccessProcessor(
-        courseRepository, enrollmentRepository, planPrincipalService,
+        courseRepository, enrollmentRepository,
         failedProvisioningRepository, planSelector, mediator, logger),
       IRequestHandler<GrantCourseAccessCommand, ErrorOr<Success>>
 {

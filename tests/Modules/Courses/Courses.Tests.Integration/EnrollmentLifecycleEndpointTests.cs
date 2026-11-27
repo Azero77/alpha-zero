@@ -366,7 +366,7 @@ public class EnrollmentLifecycleEndpointTests : BaseIntegrationTest
         // through the aggregate so the persisted column/model is exercised too
         await ExecuteDbContextAsync(async db =>
         {
-            var course = await db.Courses.Include(c => c.Plans).FirstAsync(c => c.Id == courseId);
+            var course = await db.Courses.Include(c => c.CatalogPlans).FirstAsync(c => c.Id == courseId);
             course.AddPlan("Windowed", Guid.NewGuid(), days).IsError.Should().BeFalse();
             await db.SaveChangesAsync();
         });

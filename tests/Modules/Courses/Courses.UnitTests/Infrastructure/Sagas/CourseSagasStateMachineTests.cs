@@ -48,8 +48,8 @@ public class CourseRedemptionSagaTests : SagaHarnessTestBase<CourseRedemptionSag
                 Machine.Enrolling, TestStateTimeout))
             .Should().Contain(command.Id, "the saga must reach Enrolling with the unlock payload persisted");
 
-        await WaitUntilAsync(() => Recorder.Received<EnrollStudentFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
-        Recorder.Received<EnrollStudentFromSagaCommand>().Should().ContainSingle(c =>
+        await WaitUntilAsync(() => Recorder.Received<EnrollFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
+        Recorder.Received<EnrollFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == command.Id && c.UserId == command.UserId && c.CourseId == courseId);
     }
 
@@ -68,10 +68,10 @@ public class CourseRedemptionSagaTests : SagaHarnessTestBase<CourseRedemptionSag
         await Harness.Bus.Publish(command);
         await MachineHarness().Exists(command.Id, Machine.Enrolling, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentEnrolledFromSagaEvent(command.Id, principalId));
+        await Harness.Bus.Publish(new EnrolledFromSagaEvent(command.Id, principalId));
         await MachineHarness().Exists(command.Id, Machine.Authorizing, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentRoleAssignedFromSagaEvent(command.Id));
+        await Harness.Bus.Publish(new RoleAssignedFromSagaEvent(command.Id));
 
         // Assert: the machine ran Enrolling -> Authorizing -> Final, recording both timestamps
         // (note: CourseRedemptionSaga.Finalize() only transitions to Final - the instance stays
@@ -79,9 +79,9 @@ public class CourseRedemptionSagaTests : SagaHarnessTestBase<CourseRedemptionSag
         (await MachineHarness().Exists(x => x.EnrolledAt != null && x.AuthorizedAt != null, Machine.Final, TestStateTimeout))
             .Should().Contain(command.Id, "the finalized saga must carry the enroll and authorize timestamps");
 
-        await WaitUntilAsync(() => Recorder.Received<AssignStudentRoleFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
-        Recorder.Received<EnrollStudentFromSagaCommand>().Should().ContainSingle();
-        Recorder.Received<AssignStudentRoleFromSagaCommand>().Should().ContainSingle(c =>
+        await WaitUntilAsync(() => Recorder.Received<AssignRoleFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
+        Recorder.Received<EnrollFromSagaCommand>().Should().ContainSingle();
+        Recorder.Received<AssignRoleFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == command.Id && c.PrincipalId == principalId);
     }
 
@@ -95,14 +95,14 @@ public class CourseRedemptionSagaTests : SagaHarnessTestBase<CourseRedemptionSag
         await MachineHarness().Exists(command.Id, Machine.Enrolling, TestStateTimeout);
 
         // Act: the enroll consumer reports failure
-        await Harness.Bus.Publish(new StudentEnrollmentFailedEvent(command.Id, "Course not found."));
+        await Harness.Bus.Publish(new EnrollmentFailedEvent(command.Id, "Course not found."));
 
         // Assert
         (await MachineHarness().Exists(
                 x => x.FailureReason == "Course not found.", Machine.Failed, TestStateTimeout))
             .Should().Contain(command.Id, "the Failed state must carry the enroll consumer's reason");
 
-        Recorder.Received<AssignStudentRoleFromSagaCommand>().Should().BeEmpty(
+        Recorder.Received<AssignRoleFromSagaCommand>().Should().BeEmpty(
             "role assignment is never attempted when enrollment failed");
     }
 
@@ -116,20 +116,20 @@ public class CourseRedemptionSagaTests : SagaHarnessTestBase<CourseRedemptionSag
         await Harness.Bus.Publish(command);
         await MachineHarness().Exists(command.Id, Machine.Enrolling, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentEnrolledFromSagaEvent(command.Id, Guid.NewGuid()));
+        await Harness.Bus.Publish(new EnrolledFromSagaEvent(command.Id, Guid.NewGuid()));
         await MachineHarness().Exists(command.Id, Machine.Authorizing, TestStateTimeout);
 
         // Act: the role-assignment consumer reports failure
-        await Harness.Bus.Publish(new StudentRoleAssignmentFailedEvent(command.Id, "Role assignment rejected."));
+        await Harness.Bus.Publish(new RoleAssignmentFailedEvent(command.Id, "Role assignment rejected."));
 
         // Assert: failed state + the compensating revocation command was sent
         (await MachineHarness().Exists(
                 x => x.FailureReason == "Role assignment rejected.", Machine.Failed, TestStateTimeout))
             .Should().Contain(command.Id, "the Failed state must carry the role-assignment failure reason");
 
-        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
-        var compensation = Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>();
-        compensation.Should().ContainSingle().Which.Should().Match<RevokeStudentEnrollmentFromSagaCommand>(c =>
+        await WaitUntilAsync(() => Recorder.Received<RevokeEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.Id));
+        var compensation = Recorder.Received<RevokeEnrollmentFromSagaCommand>();
+        compensation.Should().ContainSingle().Which.Should().Match<RevokeEnrollmentFromSagaCommand>(c =>
             c.CorrelationId == command.Id && c.UserId == command.UserId && c.CourseId == courseId,
             "compensation revokes the enrollment of the unlocking user on the unlocked course");
     }
@@ -168,9 +168,9 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
                 Machine.RevokingEnrollment, TestStateTimeout))
             .Should().Contain(command.Cause.AuditReference, "the saga must reach RevokingEnrollment with the revoke payload persisted");
 
-        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
-        var received = Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>();
-        received.Should().ContainSingle().Which.Should().Match<RevokeStudentEnrollmentFromSagaCommand>(c =>
+        await WaitUntilAsync(() => Recorder.Received<RevokeEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
+        var received = Recorder.Received<RevokeEnrollmentFromSagaCommand>();
+        received.Should().ContainSingle().Which.Should().Match<RevokeEnrollmentFromSagaCommand>(c =>
             c.CorrelationId == command.Cause.AuditReference && c.UserId == userId && c.CourseId == courseId);
     }
 
@@ -185,10 +185,10 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         await Harness.Bus.Publish(command);
         await MachineHarness().Exists(command.Cause.AuditReference, Machine.RevokingEnrollment, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentEnrollmentRevokedFromSagaEvent(command.Cause.AuditReference));
+        await Harness.Bus.Publish(new EnrollmentRevokedFromSagaEvent(command.Cause.AuditReference, Guid.NewGuid()));
         await MachineHarness().Exists(command.Cause.AuditReference, Machine.RemovingAuthorization, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentRoleRemovedFromSagaEvent(command.Cause.AuditReference));
+        await Harness.Bus.Publish(new RoleRemovedFromSagaEvent(command.Cause.AuditReference));
 
         // Assert: the machine reached Final with all three timestamps recorded
         // (note: CourseRevocationSaga.Finalize() only transitions to Final - the instance stays
@@ -196,9 +196,9 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         (await MachineHarness().Exists(x => x.UnauthorizedAt != null, Machine.Final, TestStateTimeout))
             .Should().Contain(command.Cause.AuditReference, "the finalized saga must carry the authorization-removal timestamp");
 
-        await WaitUntilAsync(() => Recorder.Received<RemoveStudentRoleFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
-        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle();
-        Recorder.Received<RemoveStudentRoleFromSagaCommand>().Should().ContainSingle(c =>
+        await WaitUntilAsync(() => Recorder.Received<RemoveRoleFromSagaCommand>().Any(c => c.CorrelationId == command.Cause.AuditReference));
+        Recorder.Received<RevokeEnrollmentFromSagaCommand>().Should().ContainSingle();
+        Recorder.Received<RemoveRoleFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == command.Cause.AuditReference);
     }
 
@@ -212,14 +212,14 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         await MachineHarness().Exists(eventId, Machine.RevokingEnrollment, TestStateTimeout);
 
         // Act: the revoke consumer reports failure
-        await Harness.Bus.Publish(new StudentEnrollmentRevocationFailedEvent(eventId, "Enrollment revocation command failed."));
+        await Harness.Bus.Publish(new EnrollmentRevocationFailedEvent(eventId, "Enrollment revocation command failed."));
 
         // Assert
         (await MachineHarness().Exists(
                 x => x.FailureReason == "Enrollment revocation command failed.", Machine.Failed, TestStateTimeout))
             .Should().Contain(eventId, "the Failed state must carry the revocation failure reason");
 
-        Recorder.Received<RemoveStudentRoleFromSagaCommand>().Should().BeEmpty();
+        Recorder.Received<RemoveRoleFromSagaCommand>().Should().BeEmpty();
     }
 
     [Fact]
@@ -231,11 +231,11 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         await Harness.Bus.Publish(command);
         await MachineHarness().Exists(eventId, Machine.RevokingEnrollment, TestStateTimeout);
 
-        await Harness.Bus.Publish(new StudentEnrollmentRevokedFromSagaEvent(eventId));
+        await Harness.Bus.Publish(new EnrollmentRevokedFromSagaEvent(eventId, Guid.NewGuid()));
         await MachineHarness().Exists(eventId, Machine.RemovingAuthorization, TestStateTimeout);
 
         // Act
-        await Harness.Bus.Publish(new StudentRoleRemovalFailedEvent(eventId, "Role removal timed out."));
+        await Harness.Bus.Publish(new RoleRemovalFailedEvent(eventId, "Role removal timed out."));
 
         // Assert
         (await MachineHarness().Exists(
@@ -264,8 +264,8 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
                 Machine.RevokingEnrollment, TestStateTimeout))
             .Should().Contain(message.Cause.AuditReference);
 
-        await WaitUntilAsync(() => Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == message.Cause.AuditReference));
-        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+        await WaitUntilAsync(() => Recorder.Received<RevokeEnrollmentFromSagaCommand>().Any(c => c.CorrelationId == message.Cause.AuditReference));
+        Recorder.Received<RevokeEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == message.Cause.AuditReference && c.UserId == message.UserId && c.CourseId == courseId);
     }
 
@@ -288,12 +288,12 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
             .Should().Contain(message.Cause.AuditReference,
                 "an idempotent revoke of an already-inactive enrollment must complete the saga");
 
-        await WaitUntilAsync(() => Recorder.Received<RemoveStudentRoleFromSagaCommand>()
+        await WaitUntilAsync(() => Recorder.Received<RemoveRoleFromSagaCommand>()
             .Any(c => c.CorrelationId == message.Cause.AuditReference));
-        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+        Recorder.Received<RevokeEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == message.Cause.AuditReference && c.UserId == message.UserId && c.CourseId == courseId);
-        Recorder.Received<StudentEnrollmentRevocationFailedEvent>().Should().BeEmpty();
-        Recorder.Received<StudentRoleRemovalFailedEvent>().Should().BeEmpty();
+        Recorder.Received<EnrollmentRevocationFailedEvent>().Should().BeEmpty();
+        Recorder.Received<RoleRemovalFailedEvent>().Should().BeEmpty();
     }
 
     [Fact]
@@ -306,8 +306,23 @@ public class CourseRevocationSagaTests : SagaHarnessTestBase<CourseRevocationSag
         await Harness.Bus.Publish(message);
         await Task.Delay(250);
 
-        Recorder.Received<RevokeStudentEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
+        Recorder.Received<RevokeEnrollmentFromSagaCommand>().Should().ContainSingle(c =>
             c.CorrelationId == message.Cause.AuditReference);
+    }
+
+    [Fact]
+    public async Task Saga_Should_FinalizeWithoutRemovingRole_WhenEnrollmentHasNoPlanPrincipal()
+    {
+        var eventId = Guid.NewGuid();
+        var command = RevokedEvent(eventId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        await Harness.Bus.Publish(command);
+        await MachineHarness().Exists(eventId, Machine.RevokingEnrollment, TestStateTimeout);
+
+        await Harness.Bus.Publish(new EnrollmentRevokedFromSagaEvent(eventId, PrincipalId: null));
+
+        (await MachineHarness().Exists(x => x.UnauthorizedAt != null, Machine.Final, TestStateTimeout))
+            .Should().Contain(eventId);
+        Recorder.Received<RemoveRoleFromSagaCommand>().Should().BeEmpty();
     }
 
     private static RevokeCourseAccessCommand RevokedEvent(

@@ -126,8 +126,14 @@ public class Course : TenantOwnedAggregate, ISoftDeletable
         var input = ValidatePlan(name, accessWindowDays);
         if (input.IsError) return input.Errors;
 
+        if (principalId == Guid.Empty)
+            return Error.Validation("Course.PlanPrincipalId", "PrincipalId is required.");
+
         if (_plans.Any(p => !p.IsRemoved && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
             return Error.Conflict("Course.PlanExists", $"A plan with name '{name}' already exists.");
+
+        if (_plans.Any(p => p.PrincipalId == principalId))
+            return Error.Conflict("Course.PlanPrincipalExists", $"Principal '{principalId}' is already assigned to a plan.");
 
         var plan = CoursePlan.Create(Id, name, principalId, accessWindowDays, planId);
         plan.AdvanceCatalogSourceVersion();
@@ -138,7 +144,7 @@ public class Course : TenantOwnedAggregate, ISoftDeletable
         return plan;
     }
 
-    public ErrorOr<Success> UpdatePlan(Guid planId, string name, Guid principalId, int? accessWindowDays = null)
+    public ErrorOr<Success> UpdatePlan(Guid planId, string name, int? accessWindowDays = null)
     {
         var input = ValidatePlan(name, accessWindowDays);
         if (input.IsError) return input.Errors;
@@ -149,7 +155,7 @@ public class Course : TenantOwnedAggregate, ISoftDeletable
         if (_plans.Any(p => !p.IsRemoved && p.Id != planId && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
             return Error.Conflict("Course.PlanExists", $"A plan with name '{name}' already exists.");
 
-        plan.Update(name, principalId, accessWindowDays);
+        plan.Update(name, accessWindowDays);
         plan.AdvanceCatalogSourceVersion();
         AddCoursePlanCatalogEvent(plan, Status == CourseStatus.Published
             ? CoursePlanCatalogAvailability.Available

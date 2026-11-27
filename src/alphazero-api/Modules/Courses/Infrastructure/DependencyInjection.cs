@@ -72,7 +72,7 @@ public static class DependencyInjection
         moduleServices.AddScoped<IEnrollmentAuditRepository, EnrollmentAuditRepository>();
         moduleServices.AddScoped<IFailedProvisioningRecordRepository, FailedProvisioningRecordRepository>();
         moduleServices.AddScoped<IAssessmentService, AssessmentService>();
-        moduleServices.AddScoped<ICoursePlanPrincipalService, CoursePlanPrincipalService>();
+        moduleServices.AddScoped<IPrincipalLookupService, PrincipalLookupService>();
         moduleServices.AddScoped<IUnitOfWork, UnitOfWork<AppDbContext>>();
         moduleServices.AddTransient<ICourseQueryBuilder, CourseQueryBuilder>();
 

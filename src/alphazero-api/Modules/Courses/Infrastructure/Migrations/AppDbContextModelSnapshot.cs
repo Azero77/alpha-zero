@@ -202,6 +202,9 @@ namespace AlphaZero.Modules.Courses.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("PrincipalId")
+                        .IsUnique();
+
                     b.HasIndex("CourseId", "Name")
                         .IsUnique()
                         .HasFilter("\"IsRemoved\" = FALSE");
@@ -327,6 +330,9 @@ namespace AlphaZero.Modules.Courses.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid>("CourseId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("CoursePlanId")
                         .HasColumnType("uuid");
 
                     b.Property<DateTime>("EnrolledOn")

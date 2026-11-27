@@ -1,11 +1,10 @@
-using FluentAssertions;
 using AlphaZero.Modules.Courses.Application.Enrollments.Commands.Enroll;
 using AlphaZero.Modules.Courses.Application.Repositories;
 using AlphaZero.Modules.Courses.Domain.Aggregates.Courses;
 using AlphaZero.Modules.Courses.Infrastructure.Consumers.Saga;
-using MediatR;
 using AlphaZero.Modules.Courses.IntegrationEvents;
 using AlphaZero.Shared.Domain;
+using FluentAssertions;
 using MassTransit;
 using Microsoft.Extensions.Logging;
 using Moq;
@@ -13,24 +12,24 @@ using Xunit;
 
 namespace AlphaZero.Modules.Courses.UnitTests.Infrastructure.Consumers.Saga;
 
-public class EnrollStudentFromSagaConsumerTests
+public class EnrollFromSagaConsumerTests
 {
     private readonly Mock<ICoursesModule> _coursesModuleMock;
     private readonly Mock<ICourseRepository> _courseRepositoryMock;
-    private readonly Mock<ILogger<EnrollStudentFromSagaConsumer>> _loggerMock;
-    private readonly Mock<ConsumeContext<EnrollStudentFromSagaCommand>> _contextMock;
-    private readonly EnrollStudentFromSagaConsumer _consumer;
+    private readonly Mock<ILogger<EnrollFromSagaConsumer>> _loggerMock;
+    private readonly Mock<ConsumeContext<EnrollFromSagaCommand>> _contextMock;
+    private readonly EnrollFromSagaConsumer _consumer;
 
-    public EnrollStudentFromSagaConsumerTests()
+    public EnrollFromSagaConsumerTests()
     {
         _coursesModuleMock = new Mock<ICoursesModule>();
         _courseRepositoryMock = new Mock<ICourseRepository>();
-        _loggerMock = new Mock<ILogger<EnrollStudentFromSagaConsumer>>();
-        _contextMock = new Mock<ConsumeContext<EnrollStudentFromSagaCommand>>();
+        _loggerMock = new Mock<ILogger<EnrollFromSagaConsumer>>();
+        _contextMock = new Mock<ConsumeContext<EnrollFromSagaCommand>>();
 
-        _consumer = new EnrollStudentFromSagaConsumer(
-            _coursesModuleMock.Object, 
-            _courseRepositoryMock.Object, 
+        _consumer = new EnrollFromSagaConsumer(
+            _coursesModuleMock.Object,
+            _courseRepositoryMock.Object,
             _loggerMock.Object);
     }
 
@@ -45,70 +44,59 @@ public class EnrollStudentFromSagaConsumerTests
     [Fact]
     public async Task Consume_Should_PublishFailedEvent_WhenCourseNotFound()
     {
-        // Arrange
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Standard", ResourceArn.ForCourse(Guid.NewGuid(), Guid.NewGuid()));
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "Standard", ResourceArn.ForCourse(Guid.NewGuid(), Guid.NewGuid()));
         _contextMock.Setup(x => x.Message).Returns(command);
         SetupQuery(null);
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert
-        _contextMock.Verify(x => x.Publish(It.Is<StudentEnrollmentFailedEvent>(e => e.CorrelationId == command.CorrelationId && e.Reason == "Course not found."), It.IsAny<CancellationToken>()), Times.Once);
+        _contextMock.Verify(x => x.Publish(It.Is<EnrollmentFailedEvent>(e => e.CorrelationId == command.CorrelationId && e.Reason == "Course not found."), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
     public async Task Consume_Should_PublishFailedEvent_WhenPlanNotFound()
     {
-        // Arrange
         var courseId = Guid.NewGuid();
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Premium", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Premium", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
         _contextMock.Setup(x => x.Message).Returns(command);
-        
+
         var course = Course.Create(courseId, Guid.NewGuid(), "Title", null, Guid.NewGuid()).Value;
-        course.AddPlan("Standard", Guid.NewGuid()); // Add different plan
+        course.AddPlan("Standard", Guid.NewGuid());
 
         SetupQuery(course);
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert
-        _contextMock.Verify(x => x.Publish(It.Is<StudentEnrollmentFailedEvent>(e => e.CorrelationId == command.CorrelationId && e.Reason.Contains("Plan 'Premium' not found on Course")), It.IsAny<CancellationToken>()), Times.Once);
+        _contextMock.Verify(x => x.Publish(It.Is<EnrollmentFailedEvent>(e => e.CorrelationId == command.CorrelationId && e.Reason.Contains("Plan 'Premium' not found on Course")), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
     public async Task Consume_Should_PublishEnrolledEvent_WhenSuccessful()
     {
-        // Arrange
         var courseId = Guid.NewGuid();
         var principalId = Guid.NewGuid();
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
         _contextMock.Setup(x => x.Message).Returns(command);
-        
+
         var course = Course.Create(courseId, Guid.NewGuid(), "Title", null, Guid.NewGuid()).Value;
         course.AddPlan("Standard", principalId);
 
         SetupQuery(course);
-            
+
         _coursesModuleMock.Setup(x => x.Send(It.IsAny<EnrollInCourseCommand>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Guid.NewGuid());
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert
-        _contextMock.Verify(x => x.Publish(It.Is<StudentEnrolledFromSagaEvent>(e => e.CorrelationId == command.CorrelationId && e.PrincipalId == principalId), It.IsAny<CancellationToken>()), Times.Once);
+        _contextMock.Verify(x => x.Publish(It.Is<EnrolledFromSagaEvent>(e => e.CorrelationId == command.CorrelationId && e.PrincipalId == principalId), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
     public async Task Consume_Should_StampAccessExpiresOn_WhenPlanCarriesAccessWindow()
     {
-        // Arrange (issue #34): a plan with an access window; enrollment created from it by the
-        // redemption saga must carry the expiry instant
         var courseId = Guid.NewGuid();
         var principalId = Guid.NewGuid();
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
         _contextMock.Setup(x => x.Message).Returns(command);
 
         var course = Course.Create(courseId, Guid.NewGuid(), "Title", null, Guid.NewGuid()).Value;
@@ -120,28 +108,19 @@ public class EnrollStudentFromSagaConsumerTests
             .Setup(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(It.IsAny<EnrollInCourseCommand>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Guid.NewGuid());
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert: the forwarded enroll command carries the plan-derived expiry instant
         _coursesModuleMock.Verify(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(
             It.Is<EnrollInCourseCommand>(c => c.AccessExpiresOn.HasValue && c.AccessExpiresOn.Value >= DateTime.UtcNow.AddDays(6.9)),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    // ------------------------------------------------------------------
-    // Step 9 (§3.2.2): the enrolling flow stamps the enrollment's grant — windowed plans ride
-    // the per-(course, plan) principal onto the created event; unlimited passes null
-    // (shared student template, unchanged).
-    // ------------------------------------------------------------------
-
     [Fact]
     public async Task Consume_Should_CarryPlanPrincipal_WhenPlanCarriesAccessWindow()
     {
-        // Arrange — windowed plan whose principal is the minted per-(course, plan) principal
         var courseId = Guid.NewGuid();
         var planPrincipalId = Guid.NewGuid();
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
         _contextMock.Setup(x => x.Message).Returns(command);
 
         var course = Course.Create(courseId, Guid.NewGuid(), "Title", null, Guid.NewGuid()).Value;
@@ -153,25 +132,23 @@ public class EnrollStudentFromSagaConsumerTests
             .Setup(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(It.IsAny<EnrollInCourseCommand>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Guid.NewGuid());
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert
         _coursesModuleMock.Verify(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(
-            It.Is<EnrollInCourseCommand>(c => c.CoursePlanPrincipalId == planPrincipalId),
+            It.Is<EnrollInCourseCommand>(c => c.CoursePlanPrincipalId == planPrincipalId && c.CoursePlanId == course.Plans.Single().Id),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
-    public async Task Consume_Should_CarryNullPrincipal_WhenPlanIsUnlimited()
+    public async Task Consume_Should_CarryPlanPrincipalAndPlanId_WhenPlanIsUnlimited()
     {
-        // Arrange — unlimited plan
         var courseId = Guid.NewGuid();
-        var command = new EnrollStudentFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
+        var planPrincipalId = Guid.NewGuid();
+        var command = new EnrollFromSagaCommand(Guid.NewGuid(), Guid.NewGuid(), courseId, "Standard", ResourceArn.ForCourse(Guid.NewGuid(), courseId));
         _contextMock.Setup(x => x.Message).Returns(command);
 
         var course = Course.Create(courseId, Guid.NewGuid(), "Title", null, Guid.NewGuid()).Value;
-        course.AddPlan("Standard", Guid.NewGuid()).Value.Should().NotBeNull();
+        var plan = course.AddPlan("Standard", planPrincipalId).Value;
 
         SetupQuery(course);
 
@@ -179,12 +156,13 @@ public class EnrollStudentFromSagaConsumerTests
             .Setup(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(It.IsAny<EnrollInCourseCommand>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Guid.NewGuid());
 
-        // Act
         await _consumer.Consume(_contextMock.Object);
 
-        // Assert — null grant ⇒ shared student template in the Identity consumer branch
         _coursesModuleMock.Verify(x => x.Send<global::ErrorOr.ErrorOr<Guid>>(
-            It.Is<EnrollInCourseCommand>(c => c.CoursePlanPrincipalId == (Guid?)null && c.AccessExpiresOn == (DateTime?)null),
+            It.Is<EnrollInCourseCommand>(c =>
+                c.CoursePlanPrincipalId == planPrincipalId &&
+                c.CoursePlanId == plan.Id &&
+                c.AccessExpiresOn == (DateTime?)null),
             It.IsAny<CancellationToken>()), Times.Once);
     }
 }

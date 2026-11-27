@@ -1,6 +1,6 @@
 # A live plan always has a principal; principals are never deleted
 
-**Status:** accepted (2026-11-26)
+**Status:** superseded by ADR-0008 (2026-11-27)
 
 ## Context
 

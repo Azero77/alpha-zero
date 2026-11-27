@@ -1,6 +1,6 @@
 # Every plan has a deterministic principal; the shared student template is retired
 
-**Status:** accepted (2026-11-26). Supersedes the shared-template rule in
+**Status:** superseded by ADR-0007 (2026-11-27). Supersedes the shared-template rule in
 `docs/specs/enrollment-lifecycle-and-access-tickets.md:24` and
 `docs/Identity/how-to/integrate-in-module.md:52`; those documents are to be amended, but were
 not edited during the decision session.

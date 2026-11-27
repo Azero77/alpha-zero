@@ -25,7 +25,6 @@ public class GrantCourseAccessCommandHandlerTests : IDisposable
 {
     private readonly ICourseRepository _courseRepository = Substitute.For<ICourseRepository>();
     private readonly IEnrollmentRepository _enrollmentRepository = Substitute.For<IEnrollmentRepository>();
-    private readonly ICoursePlanPrincipalService _planPrincipalService = Substitute.For<ICoursePlanPrincipalService>();
     private readonly ISender _mediator = Substitute.For<ISender>();
     private readonly AppDbContext _dbContext;
     private readonly GrantCourseAccessCommandHandler _handler;
@@ -45,7 +44,7 @@ public class GrantCourseAccessCommandHandlerTests : IDisposable
         IFailedProvisioningRecordRepository failed = new FailedProvisioningRecordRepository(_dbContext);
 
         _handler = new GrantCourseAccessCommandHandler(
-            _courseRepository, _enrollmentRepository, _planPrincipalService, failed,
+            _courseRepository, _enrollmentRepository, failed,
             new CoursePlanSelector(), _mediator,
             Substitute.For<ILogger<GrantCourseAccessCommandHandler>>());
     }
@@ -56,34 +55,39 @@ public class GrantCourseAccessCommandHandlerTests : IDisposable
         new(PurchaseId, CourseAccessSourceType.Purchase, UserId, TenantId,
             ResourceArn.ForCourse(TenantId, CourseId).ToString(), metadata);
 
-    private void SetupSinglePlanCourse(out Guid planId)
+    private void SetupSinglePlanCourse(out Guid planId, out Guid principalId, int? accessWindowDays = null)
     {
-        var principalId = Guid.NewGuid();
+        principalId = Guid.NewGuid();
         var course = Course.Create(CourseId, TenantId, "Physics 101", "Desc", Guid.NewGuid()).Value;
-        planId = course.AddPlan("Standard", principalId).Value.Id;
+        planId = course.AddPlan("Standard", principalId, accessWindowDays).Value.Id;
         var builder = Substitute.For<ICourseQueryBuilder>();
         builder.WithPlans(Arg.Any<bool>()).Returns(builder);
         builder.ExecuteAsync(Arg.Any<CancellationToken>()).Returns(course);
         _courseRepository.Query(CourseId).Returns(builder);
         _enrollmentRepository.GetFirst(Arg.Any<System.Linq.Expressions.Expression<Func<Enrollment, bool>>>(), Arg.Any<CancellationToken>())
             .Returns((Enrollment?)null);
-        _planPrincipalService.EnsurePlanPrincipalAsync(CourseId, planId, TenantId, Arg.Any<CancellationToken>())
-            .Returns(principalId);
         _mediator.Send(Arg.Any<EnrollInCourseCommand>(), Arg.Any<CancellationToken>())
             .Returns((ErrorOr<Guid>)Guid.NewGuid());
     }
 
-    [Fact]
-    public async Task Handle_Should_EnrollPurchaseSource_UsingPlanSelectorMetadata()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(30)]
+    public async Task Handle_Should_EnrollPurchaseSource_PassingPlanIdAndPlanPrincipal(int? accessWindowDays)
     {
-        SetupSinglePlanCourse(out var planId);
+        SetupSinglePlanCourse(out var planId, out var principalId, accessWindowDays);
         using var metadata = JsonDocument.Parse($$"""{"plan":"{{planId}}"}""");
 
         var result = await _handler.Handle(PurchaseCommand(metadata), CancellationToken.None);
 
         result.IsError.Should().BeFalse();
-        await _planPrincipalService.Received().EnsurePlanPrincipalAsync(CourseId, planId, TenantId, Arg.Any<CancellationToken>());
-        await _mediator.Received(1).Send(Arg.Any<EnrollInCourseCommand>(), Arg.Any<CancellationToken>());
+        await _mediator.Received(1).Send(
+            Arg.Is<EnrollInCourseCommand>(c =>
+                c.StudentId == UserId &&
+                c.CourseId == CourseId &&
+                c.CoursePlanPrincipalId == principalId &&
+                c.CoursePlanId == planId),
+            Arg.Any<CancellationToken>());
         (await _dbContext.FailedProvisioningRecords.ToListAsync()).Should().BeEmpty();
     }
 

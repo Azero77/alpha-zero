@@ -45,7 +45,7 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
                         msg.SourceType, msg.SourceId, msg.UserId, msg.Cause.CauseType);
                 })
                 .TransitionTo(RevokingEnrollment)
-                .Send(context => new RevokeStudentEnrollmentFromSagaCommand(
+                .Send(context => new RevokeEnrollmentFromSagaCommand(
                     context.Saga.CorrelationId,
                     context.Saga.UserId,
                     ExtractCourseId(context.Saga.ResourceArn)))
@@ -56,13 +56,28 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
                 .Then(context =>
                 {
                     context.Saga.RevokedAt = DateTime.UtcNow;
-                    _logger.LogInformation("Enrollment for User {UserId} Revoked. Proceeding to remove Authorization.", context.Saga.UserId);
                 })
-                .TransitionTo(RemovingAuthorization)
-                .Send(context => new RemoveStudentRoleFromSagaCommand(
-                    context.Saga.CorrelationId,
-                    context.Saga.UserId,
-                    ResourceArn.Create(context.Saga.ResourceArn).Value))
+                .IfElse(
+                    context => context.Message.PrincipalId is Guid principalId && principalId != Guid.Empty,
+                    then => then
+                        .Then(context => _logger.LogInformation(
+                            "Enrollment for User {UserId} Revoked. Proceeding to remove Authorization for Principal {PrincipalId}.",
+                            context.Saga.UserId, context.Message.PrincipalId))
+                        .TransitionTo(RemovingAuthorization)
+                        .Send(context => new RemoveRoleFromSagaCommand(
+                            context.Saga.CorrelationId,
+                            context.Saga.UserId,
+                            ResourceArn.Create(context.Saga.ResourceArn).Value,
+                            context.Message.PrincipalId)),
+                    otherwise => otherwise
+                        .Then(context =>
+                        {
+                            context.Saga.UnauthorizedAt = DateTime.UtcNow;
+                            _logger.LogInformation(
+                                "Enrollment for User {UserId} Revoked with no associated plan principal (pre-plan or missing). Revocation Saga Finalized.",
+                                context.Saga.UserId);
+                        })
+                        .Finalize())
         );
 
         During(RemovingAuthorization,
@@ -74,7 +89,7 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
                 })
                 .Finalize(),
 
-            When(StudentRoleRemovalFailed)
+            When(RoleRemovalFailed)
                 .Then(context =>
                 {
                     context.Saga.FailureReason = context.Message.Reason;
@@ -84,7 +99,7 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
         );
 
         During(RevokingEnrollment,
-            When(StudentEnrollmentRevocationFailed)
+            When(EnrollmentRevocationFailed)
                 .Then(context =>
                 {
                     context.Saga.FailureReason = context.Message.Reason;
@@ -108,8 +123,8 @@ public class CourseRevocationSaga : MassTransitStateMachine<CourseRevocationStat
     public State Failed { get; private set; } = null!;
 
     public Event<RevokeCourseAccessCommand> RevocationRequested { get; private set; } = null!;
-    public Event<StudentEnrollmentRevokedFromSagaEvent> EnrollmentRevoked { get; private set; } = null!;
-    public Event<StudentRoleRemovedFromSagaEvent> RoleRemoved { get; private set; } = null!;
-    public Event<StudentEnrollmentRevocationFailedEvent> StudentEnrollmentRevocationFailed { get; private set; } = null!;
-    public Event<StudentRoleRemovalFailedEvent> StudentRoleRemovalFailed { get; private set; } = null!;
+    public Event<EnrollmentRevokedFromSagaEvent> EnrollmentRevoked { get; private set; } = null!;
+    public Event<RoleRemovedFromSagaEvent> RoleRemoved { get; private set; } = null!;
+    public Event<EnrollmentRevocationFailedEvent> EnrollmentRevocationFailed { get; private set; } = null!;
+    public Event<RoleRemovalFailedEvent> RoleRemovalFailed { get; private set; } = null!;
 }

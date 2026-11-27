@@ -473,7 +473,7 @@ Courses consumers translate those Payments-owned facts into the Courses-owned co
 - migrate revocation saga/state identity away from `AccessCodeId`;
 - keep Library consumers as thin AccessCode mappings;
 - add Payments consumers as thin Purchase mappings;
-- preserve plan selection, Identity principal ensure, enrollment, failure parking, retry, and idempotent revoke behavior.
+- preserve plan selection, Identity principal existence checks, enrollment, failure parking, retry, and idempotent revoke behavior.
 
 This is one Courses capability refactor, not a Payments copy. A migration/backfill marks existing rows `SourceType = AccessCode` and `SourceId = old AccessCodeId` before dropping/renaming the old field.
 

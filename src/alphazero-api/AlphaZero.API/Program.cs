@@ -272,6 +272,7 @@ public class Program
                 cfg.UseDelayedMessageScheduler();
                 cfg.UseConsumeFilter(typeof(TenantConsumeFilter<>), context);
                 cfg.UsePublishFilter(typeof(TenantPublishFilter<>), context);
+                cfg.UseSendFilter(typeof(TenantSendFilter<>), context);
                 cfg.ConfigureEndpoints(context);
             });
 
@@ -303,6 +304,7 @@ public class Program
                 cfg.Host(hostRegion, h => { });
                 cfg.UseConsumeFilter(typeof(TenantConsumeFilter<>), context);
                 cfg.UsePublishFilter(typeof(TenantPublishFilter<>), context);
+                cfg.UseSendFilter(typeof(TenantSendFilter<>), context);
                 cfg.ConfigureEndpoints(context);
             });
 

@@ -38,13 +38,12 @@ public class ProvisionAccessCodeCommandValidator : AbstractValidator<ProvisionAc
 public sealed class ProvisionAccessCodeCommandHandler(
     ICourseRepository courseRepository,
     IEnrollmentRepository enrollmentRepository,
-    ICoursePlanPrincipalService planPrincipalService,
     IFailedProvisioningRecordRepository failedProvisioningRepository,
     CoursePlanSelector planSelector,
     ISender mediator,
     ILogger<GrantCourseAccessCommandHandler> logger)
     : GrantCourseAccessProcessor(
-        courseRepository, enrollmentRepository, planPrincipalService,
+        courseRepository, enrollmentRepository,
         failedProvisioningRepository, planSelector, mediator, logger),
       IRequestHandler<ProvisionAccessCodeCommand, ErrorOr<Success>>
 {

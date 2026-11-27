@@ -18,6 +18,9 @@ public class CoursePlan : Entity
 
     private CoursePlan(Guid id, Guid courseId, string name, Guid principalId, int? accessWindowDays = null) : base(id)
     {
+        if (principalId == Guid.Empty)
+            throw new ArgumentException("PrincipalId cannot be empty.", nameof(principalId));
+
         CourseId = courseId;
         Name = name;
         CatalogSourceVersion = 0;
@@ -26,16 +29,14 @@ public class CoursePlan : Entity
         AccessWindowDays = accessWindowDays;
     }
 
-    /// <param name="planId">Optional explicit id — the plan-creation flow pre-computes it so the per-(course, plan) principal (§3.2.1) can be minted before the plan aggregates.</param>
     public static CoursePlan Create(Guid courseId, string name, Guid principalId, int? accessWindowDays = null, Guid? planId = null)
     {
         return new CoursePlan(planId ?? Guid.NewGuid(), courseId, name, principalId, accessWindowDays);
     }
 
-    public void Update(string name, Guid principalId, int? accessWindowDays = null)
+    public void Update(string name, int? accessWindowDays = null)
     {
         Name = name;
-        PrincipalId = principalId;
         AccessWindowDays = accessWindowDays;
     }
 

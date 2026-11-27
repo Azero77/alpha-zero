@@ -34,5 +34,8 @@ public class CoursePlanConfiguration : IEntityTypeConfiguration<CoursePlan>
 
         // Removed plans retain their history but must not block reusing a live plan name.
         builder.HasIndex(p => new { p.CourseId, p.Name }).IsUnique().HasFilter("\"IsRemoved\" = FALSE");
+
+        // ADR 0007: one principal per plan across ALL rows including removed plans (no sharing, no reuse).
+        builder.HasIndex(p => p.PrincipalId).IsUnique();
     }
 }
