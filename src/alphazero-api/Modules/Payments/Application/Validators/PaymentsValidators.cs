@@ -1,5 +1,6 @@
 using AlphaZero.Modules.Payments.Application.Catalog;
 using AlphaZero.Modules.Payments.Application.Checkout;
+using AlphaZero.Modules.Payments.Application.Finance;
 using AlphaZero.Modules.Payments.Application.Settings;
 using FluentValidation;
 
@@ -100,5 +101,51 @@ public sealed class CreateCheckoutSessionValidator : AbstractValidator<CreateChe
         RuleFor(x => x.ProductId).NotEmpty();
         RuleFor(x => x.PriceId).NotEmpty();
         RuleFor(x => x.ProviderCurrencyRouteId).NotEmpty();
+    }
+}
+
+public sealed class OpenPaymentReviewValidator : AbstractValidator<OpenPaymentReview>
+{
+    public OpenPaymentReviewValidator()
+    {
+        RuleFor(x => x.ProviderAccountId).NotEmpty();
+        RuleFor(x => x.Amount).GreaterThan(0);
+        RuleFor(x => x.Currency).NotEmpty().Length(3);
+        RuleFor(x => x.OpenedByUserId).NotEmpty();
+        RuleFor(x => x.EvidenceReference).NotEmpty().MaximumLength(512);
+        RuleFor(x => x.ProviderSupportReference).MaximumLength(255).When(x => x.ProviderSupportReference is not null);
+    }
+}
+
+public sealed class DecidePaymentReviewValidator : AbstractValidator<DecidePaymentReview>
+{
+    public DecidePaymentReviewValidator()
+    {
+        RuleFor(x => x.CaseId).NotEmpty();
+        RuleFor(x => x.DecidedByUserId).NotEmpty();
+        RuleFor(x => x.Notes).MaximumLength(1024).When(x => x.Notes is not null);
+    }
+}
+
+public sealed class ApplyUnappliedFundsValidator : AbstractValidator<ApplyUnappliedFunds>
+{
+    public ApplyUnappliedFundsValidator()
+    {
+        RuleFor(x => x.CaseId).NotEmpty();
+        RuleFor(x => x.ActorUserId).NotEmpty();
+        RuleFor(x => x.Resolution).MaximumLength(1024).When(x => x.Resolution is not null);
+    }
+}
+
+public sealed class ReturnUnappliedFundsValidator : AbstractValidator<ReturnUnappliedFunds>
+{
+    public ReturnUnappliedFundsValidator()
+    {
+        RuleFor(x => x.CaseId).NotEmpty();
+        RuleFor(x => x.ExternalTransactionId).NotEmpty().MaximumLength(255);
+        RuleFor(x => x.OccurredAt).NotEmpty();
+        RuleFor(x => x.EvidenceReference).NotEmpty().MaximumLength(512);
+        RuleFor(x => x.ActorUserId).NotEmpty();
+        RuleFor(x => x.Resolution).MaximumLength(1024).When(x => x.Resolution is not null);
     }
 }

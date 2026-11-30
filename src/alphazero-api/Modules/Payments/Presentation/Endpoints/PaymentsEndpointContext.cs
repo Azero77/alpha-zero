@@ -1,5 +1,7 @@
 using System.Security.Claims;
+using AlphaZero.Modules.Payments.Application.Finance;
 using AlphaZero.Modules.Payments.Application.Queries;
+using AlphaZero.Modules.Payments.Domain.Finance;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Infrastructure.Tenats;
@@ -61,4 +63,46 @@ internal static class PaymentsEndpointContext
 
         return (tenantId.Value, tenantUser.UserId);
     }
+
+    public static ErrorOr<Guid?> ResolveOptionalStaffTenantScope(ClaimsPrincipal user, Guid? requestedTenantId)
+    {
+        var claimTenantId = user.ToTenantUserDTO()?.TenantId ?? user.ToPrincipalDTO()?.TenantId;
+        if (claimTenantId is { } boundTenantId && boundTenantId != Guid.Empty)
+        {
+            if (requestedTenantId is null || requestedTenantId == Guid.Empty)
+                return Error.Forbidden("Tenant.ScopeRequired", "Tenant-scoped actor must specify their tenant.");
+            if (requestedTenantId.Value != boundTenantId)
+                return Error.Forbidden("Tenant.Mismatch", "Requested tenant does not match caller tenant.");
+            return boundTenantId;
+        }
+
+        return requestedTenantId is { } reqTenant && reqTenant != Guid.Empty
+            ? ErrorOrFactory.From<Guid?>(reqTenant)
+            : ErrorOrFactory.From<Guid?>(null);
+    }
+
+    public static PaymentReviewCaseDto ToDto(this PaymentReviewCase reviewCase) => new(
+        reviewCase.Id,
+        reviewCase.TenantId,
+        reviewCase.ProviderAccountId,
+        reviewCase.PayableAccountId,
+        reviewCase.CheckoutSessionId,
+        reviewCase.TargetUserId,
+        reviewCase.TargetProductId,
+        reviewCase.TargetPriceId,
+        reviewCase.TargetProviderCurrencyRouteId,
+        reviewCase.PurchaseId,
+        reviewCase.ProviderTransactionId,
+        reviewCase.ResolutionProviderTransactionId,
+        reviewCase.Amount.Amount,
+        reviewCase.Amount.Currency,
+        reviewCase.Type.ToString(),
+        reviewCase.Status.ToString(),
+        reviewCase.OpenedByUserId,
+        reviewCase.ApprovedByUserId,
+        reviewCase.ProviderSupportReference,
+        reviewCase.EvidenceReference,
+        reviewCase.Resolution,
+        reviewCase.CreatedAt,
+        reviewCase.ResolvedAt);
 }

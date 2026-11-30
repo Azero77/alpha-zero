@@ -82,6 +82,42 @@ public sealed class Purchase : AggregateRoot
         return purchase;
     }
 
+    public static ErrorOr<Purchase> CreateFromAppliedReceipt(Guid id, Guid tenantId, Guid userId, Guid productId,
+        Guid priceId, Guid checkoutSessionId, Guid providerAccountId, ProviderTransaction movement,
+        string itemTitle, Money presentmentAmount, Money lockedPrice, decimal? fxRate, decimal commissionShare,
+        DateTime paidAt)
+    {
+        if (new[] { id, tenantId, userId, productId, priceId, checkoutSessionId, providerAccountId }.Any(x => x == Guid.Empty))
+            return Error.Validation("Purchase.Identity", "Purchase identity and ownership fields are required.");
+        if (movement.ProviderAccountId != providerAccountId
+            || movement.Type is not (ProviderTransactionType.Capture or ProviderTransactionType.Transfer)
+            || movement.Direction != ProviderTransactionDirection.Incoming)
+            return Error.Conflict("Purchase.Movement", "Applied Purchase must be funded by an incoming movement from its Provider Account.");
+        if (movement.Amount.Currency != lockedPrice.Currency
+            || lockedPrice.Amount > movement.Amount.Amount
+            || (lockedPrice.Currency != presentmentAmount.Currency && (fxRate is null or <= 0))
+            || (lockedPrice.Currency == presentmentAmount.Currency && fxRate is not null))
+            return Error.Conflict("Purchase.AppliedMismatch", "Locked Price does not fit the incoming unapplied movement and presentment facts.");
+        if (movement.Fee.Currency != movement.Amount.Currency)
+            return Error.Validation("Purchase.FeeCurrency", "Provider fee must use the settlement currency.");
+        if (commissionShare is < 0 or > 1)
+            return Error.Validation("Purchase.CommissionShare", "Commission Share must be between zero and one.");
+
+        var externalPaymentId = string.IsNullOrWhiteSpace(movement.ExternalPaymentId)
+            ? movement.ExternalTransactionId
+            : movement.ExternalPaymentId;
+
+        if (string.IsNullOrWhiteSpace(itemTitle) || itemTitle.Length > 255
+            || string.IsNullOrWhiteSpace(externalPaymentId) || externalPaymentId.Length > 255)
+            return Error.Validation("Purchase.Snapshot", "Applied Purchase snapshot fields are required.");
+
+        var purchase = new Purchase(id, tenantId, userId, productId, priceId, checkoutSessionId, providerAccountId,
+            movement.Id, itemTitle, presentmentAmount, lockedPrice, fxRate, movement.Fee,
+            commissionShare, externalPaymentId, PurchaseStatus.Paid, paidAt, null);
+        purchase.AddDomainEvent(new PurchasePaidDomainEvent(id, tenantId, userId, productId, paidAt));
+        return purchase;
+    }
+
     public static Purchase Reconstitute(Guid id, Guid tenantId, Guid userId, Guid productId, Guid priceId,
         Guid checkoutSessionId, Guid providerAccountId, Guid providerTransactionId, string itemTitle,
         Money presentmentAmount, Money settlementAmount, decimal? fxRate, Money providerFee,

@@ -422,13 +422,16 @@ public sealed class ShamCashEventNormalizer(
         }
 
         var invoiceExpiresAtUtc = NormalizeUtc(invoice.ExpiresAt);
-        var reason = invoice.Status.Equals("expired", StringComparison.OrdinalIgnoreCase)
-                     || occurredAtUtc >= invoiceExpiresAtUtc
-            ? "AfterWindowPayment"
-            : "InvoicePaymentMismatch";
+        var reason = invoice.Payment is not null || matched.Status == "Completed"
+            ? "DuplicateSessionReceipt"
+            : invoice.Status.Equals("expired", StringComparison.OrdinalIgnoreCase)
+              || occurredAtUtc >= invoiceExpiresAtUtc
+                ? "AfterWindowPayment"
+                : "InvoicePaymentMismatch";
 
         var expireSession = matched.Status == "Pending"
-                            && (invoice.Status.Equals("expired", StringComparison.OrdinalIgnoreCase)
+                            && (!invoice.Active
+                                || invoice.Status.Equals("expired", StringComparison.OrdinalIgnoreCase)
                                 || invoice.Status.Equals("cancelled", StringComparison.OrdinalIgnoreCase));
 
         return new NormalizedWebhookAction.UnappliedReceipt(
@@ -538,7 +541,9 @@ public sealed class ShamCashEventNormalizer(
                     : string.Equals(invoice.PaymentResult, "overpaid", StringComparison.OrdinalIgnoreCase)
                       || payment.Amount > candidate.LockedAmount
                         ? "Overpayment"
-                        : "NonExactPayment";
+                        : string.Equals(invoice.PaymentResult, "received", StringComparison.OrdinalIgnoreCase)
+                            ? "ReceivedPayment"
+                            : "NonExactPayment";
 
         return new NormalizedWebhookAction.UnappliedReceipt(
             account.ProviderAccountId,
@@ -553,7 +558,7 @@ public sealed class ShamCashEventNormalizer(
             $"Non-exact ShamCash payment {payment.TransactionId} ({reason}) for invoice {invoice.InvoiceId}",
             reason,
             candidate.SessionId,
-            ExpireLinkedSession: candidate.Status == "Pending");
+            ExpireLinkedSession: candidate.Status == "Pending" && !invoice.Active);
     }
 
     private async Task<HashSet<string>> VerifyAgainstConfiguredSecretsAsync(

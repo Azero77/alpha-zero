@@ -1,5 +1,6 @@
 using AlphaZero.Modules.Payments.Application.Catalog;
 using AlphaZero.Modules.Payments.Application.Checkout;
+using AlphaZero.Modules.Payments.Application.Finance;
 using AlphaZero.Modules.Payments.Application.Ledger;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Purchases;
@@ -63,6 +64,7 @@ public static class DependencyInjection
         services.AddScoped<IPriceRepository, CatalogPriceRepository>();
         services.AddScoped<IPaymentConfigurationRepository, PaymentConfigurationRepository>();
         services.AddScoped<IPurchaseCaptureRepository, PurchaseCaptureRepository>();
+        services.AddScoped<IFinanceReviewStore, FinanceReviewStore>();
         services.AddScoped<ILedgerWriter, LedgerWriter>();
         services.AddScoped<CheckoutRepository>();
         services.AddScoped<ICheckoutRepository>(sp => sp.GetRequiredService<CheckoutRepository>());

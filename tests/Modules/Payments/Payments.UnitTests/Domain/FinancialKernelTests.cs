@@ -5,6 +5,7 @@ using AlphaZero.Modules.Payments.Domain.Ledger;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Purchases;
 using AlphaZero.Modules.Payments.Domain.Settings;
+using ErrorOr;
 using FluentAssertions;
 
 namespace Payments.UnitTests.Domain;
@@ -271,5 +272,107 @@ public sealed class FinancialKernelTests
             null, null, null, null, caseId, null, null, [debit, credit], "Fee correction", actorId);
         valid.IsError.Should().BeFalse();
         valid.Value.CreatedByUserId.Should().Be(actorId);
+    }
+
+    [Fact]
+    public void Payment_review_case_enforces_intent_maker_checker_and_expected_previous_status_tripwires()
+    {
+        var now = DateTime.UtcNow;
+        var maker = Guid.NewGuid();
+        var checker = Guid.NewGuid();
+        var tenantId = Guid.NewGuid();
+        var providerAccountId = Guid.NewGuid();
+        var incomingTxId = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var amount = Money.Create(100m, "USD").Value;
+
+        // ApplyUnappliedFunds must provide either CheckoutSessionId or all 4 target intent fields
+        PaymentReviewCase.OpenApplyUnappliedFunds(
+            Guid.NewGuid(), tenantId, providerAccountId, incomingTxId, amount,
+            null, null, null, null, null,
+            maker, null, "ticket-1", now).IsError.Should().BeTrue();
+
+        PaymentReviewCase.OpenApplyUnappliedFunds(
+            Guid.NewGuid(), tenantId, providerAccountId, incomingTxId, amount,
+            sessionId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            maker, null, "ticket-1", now).IsError.Should().BeTrue();
+
+        var applyCase = PaymentReviewCase.OpenApplyUnappliedFunds(
+            Guid.NewGuid(), tenantId, providerAccountId, incomingTxId, amount,
+            sessionId, null, null, null, null,
+            maker, "sup-1", "ev-apply", now).Value;
+
+        applyCase.Status.Should().Be(PaymentReviewCaseStatus.Open);
+        applyCase.DomainEvents.Should().ContainSingle().Which.Should().BeOfType<PaymentReviewOpenedDomainEvent>();
+
+        // Same-actor approval is rejected
+        var sameActor = applyCase.Approve(maker, now.AddMinutes(1));
+        sameActor.IsError.Should().BeTrue();
+        sameActor.FirstError.Type.Should().Be(ErrorType.Forbidden);
+
+        // Resolving before approval is rejected
+        applyCase.ResolveApplyUnappliedFunds("premature", now.AddMinutes(1)).IsError.Should().BeTrue();
+
+        // Checker approves
+        applyCase.Approve(checker, now.AddMinutes(2)).IsError.Should().BeFalse();
+        applyCase.Status.Should().Be(PaymentReviewCaseStatus.Approved);
+        applyCase.ExpectedPreviousStatus.Should().Be(PaymentReviewCaseStatus.Open);
+        applyCase.ApprovedByUserId.Should().Be(checker);
+        applyCase.DomainEvents.OfType<PaymentReviewDecidedDomainEvent>().Should().ContainSingle();
+
+        // Double decision fails
+        applyCase.Reject(checker, "nope", now.AddMinutes(3)).IsError.Should().BeTrue();
+
+        // Resolve ApplyUnappliedFunds
+        applyCase.ResolveApplyUnappliedFunds("Applied to Purchase", now.AddMinutes(4)).IsError.Should().BeFalse();
+        applyCase.Status.Should().Be(PaymentReviewCaseStatus.Resolved);
+        applyCase.ExpectedPreviousStatus.Should().Be(PaymentReviewCaseStatus.Approved);
+        applyCase.ProviderTransactionId.Should().Be(incomingTxId);
+        applyCase.ResolutionProviderTransactionId.Should().BeNull();
+        applyCase.DomainEvents.OfType<PaymentReviewResolvedDomainEvent>().Should().ContainSingle();
+
+        // UnappliedReturn keeps incoming ProviderTransactionId intact and sets ResolutionProviderTransactionId
+        var outgoingTxId = Guid.NewGuid();
+        var returnCase = PaymentReviewCase.OpenUnappliedReturn(
+            Guid.NewGuid(), null, providerAccountId, incomingTxId, Money.Create(20m, "USD").Value,
+            maker, "sup-2", "ev-return", now).Value;
+        returnCase.Approve(checker, now.AddMinutes(1)).IsError.Should().BeFalse();
+        returnCase.ResolveUnappliedReturn(outgoingTxId, "Returned excess", now.AddMinutes(2)).IsError.Should().BeFalse();
+        returnCase.ProviderTransactionId.Should().Be(incomingTxId);
+        returnCase.ResolutionProviderTransactionId.Should().Be(outgoingTxId);
+    }
+
+    [Fact]
+    public void Purchase_create_from_applied_receipt_supports_overpaid_transfer_and_null_external_payment_id()
+    {
+        var now = DateTime.UtcNow;
+        var providerAccountId = Guid.NewGuid();
+        var tenantId = Guid.NewGuid();
+        var movement = ProviderTransaction.Record(
+            Guid.NewGuid(), providerAccountId, null, "99887766", null, null,
+            ProviderTransactionType.Transfer, ProviderTransactionDirection.Incoming,
+            Money.Create(120m, "USD").Value, Money.Create(0m, "USD", allowZero: true).Value, now, now).Value;
+        var lockedPrice = Money.Create(100m, "USD").Value;
+
+        var session = CheckoutSession.Create(
+            Guid.NewGuid(), tenantId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), now).Value;
+        session.Expire(now.AddMinutes(30)).IsError.Should().BeFalse();
+        session.CompleteFromAppliedReceipt(providerAccountId, providerAccountId, lockedPrice, lockedPrice, now.AddMinutes(45))
+            .IsError.Should().BeFalse();
+
+        var purchase = Purchase.CreateFromAppliedReceipt(
+            Guid.NewGuid(), tenantId, session.UserId, session.ProductId, session.PriceId, session.Id,
+            providerAccountId, movement, "Course Plan", lockedPrice, lockedPrice, null, 0.25m, now.AddMinutes(45)).Value;
+
+        purchase.SettlementAmount.Amount.Should().Be(100m);
+        purchase.PresentmentAmount.Amount.Should().Be(100m);
+        purchase.ExternalPaymentId.Should().Be("99887766");
+        purchase.Status.Should().Be(PurchaseStatus.Paid);
+
+        // Price greater than incoming movement fails
+        Purchase.CreateFromAppliedReceipt(
+            Guid.NewGuid(), tenantId, session.UserId, session.ProductId, session.PriceId, session.Id,
+            providerAccountId, movement, "Course Plan", Money.Create(125m, "USD").Value,
+            Money.Create(125m, "USD").Value, null, 0.25m, now).IsError.Should().BeTrue();
     }
 }
