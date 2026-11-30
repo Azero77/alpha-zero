@@ -1,3 +1,4 @@
+using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Domain.Catalog;
 using AlphaZero.Modules.Payments.Domain.Checkout;
 using AlphaZero.Modules.Payments.Domain.Ledger;
@@ -27,15 +28,47 @@ public interface ICourseAccessReader
         CancellationToken cancellationToken);
 }
 
+public sealed record HostedCheckoutRequest(
+    Guid ProviderAccountId,
+    string ProviderName,
+    ProviderEnvironment Environment,
+    string ExternalAccountId,
+    string CredentialSecretName,
+    Guid ProviderCurrencyRouteId,
+    Guid CheckoutSessionId,
+    Money LockedPrice,
+    string IntegrationCurrency,
+    string SettlementCurrency,
+    PresentmentMode PresentmentMode,
+    string ProductTitle,
+    string? ExistingExternalCheckoutId = null);
+
+public sealed record ProviderCheckoutMetadata(
+    string? PaymentNote = null,
+    string? ReceiverAddress = null,
+    string? ReceiverName = null);
+
+public sealed record HostedCheckoutResult(
+    string ExternalCheckoutId,
+    string HostedUrl,
+    DateTime? ExpiresAt,
+    ProviderCheckoutMetadata Metadata,
+    bool IsExpiredAtProvider = false);
+
 public interface ICheckoutProvider
 {
+    string ProviderName { get; }
+    bool SupportsCurrencyRoute(string integrationCurrency, string settlementCurrency, PresentmentMode presentmentMode);
+
     /// <summary>CheckoutSessionId is the deterministic provider idempotency root.</summary>
-    Task<ErrorOr<string>> CreateHostedCheckoutAsync(Guid providerCurrencyRouteId, Guid checkoutSessionId,
-        Money lockedPrice, CancellationToken cancellationToken);
+    Task<ErrorOr<HostedCheckoutResult>> CreateHostedCheckoutAsync(HostedCheckoutRequest request,
+        CancellationToken cancellationToken);
 }
 
+public sealed record CreateCheckoutSessionResult(CheckoutSession Session, HostedCheckoutResult Hosted);
+
 public sealed record CreateCheckoutSession(Guid TenantId, Guid UserId, Guid ProductId, Guid PriceId,
-    Guid ProviderCurrencyRouteId) : ICommand<CheckoutSession>;
+    Guid ProviderCurrencyRouteId) : ICommand<CreateCheckoutSessionResult>;
 
 public sealed record CheckoutEligibilityResult(IReadOnlyList<PaymentMethod> Methods, bool HasActiveEnrollment);
 
@@ -66,32 +99,97 @@ public sealed class GetAvailableCheckoutMethodsHandler(ICheckoutRepository repos
 }
 
 /// <summary>Public provider orchestrator. The durable intent phase commits before provider I/O.</summary>
-public sealed class CreateCheckoutSessionHandler(ISender sender, ICheckoutProvider provider)
-    : IRequestHandler<CreateCheckoutSession, ErrorOr<CheckoutSession>>
+public sealed class CreateCheckoutSessionHandler(ISender sender, IProviderCapabilityRegistry capabilities)
+    : IRequestHandler<CreateCheckoutSession, ErrorOr<CreateCheckoutSessionResult>>
 {
-    public async Task<ErrorOr<CheckoutSession>> Handle(CreateCheckoutSession request, CancellationToken cancellationToken)
+    public async Task<ErrorOr<CreateCheckoutSessionResult>> Handle(CreateCheckoutSession request,
+        CancellationToken cancellationToken)
     {
         var eligibility = await sender.Send(new GetAvailableCheckoutMethods(request.TenantId, request.UserId,
             request.ProductId, request.PriceId), cancellationToken);
         if (eligibility.IsError) return eligibility.Errors;
-        if (!eligibility.Value.Methods.Any(method => method.ProviderCurrencyRouteId == request.ProviderCurrencyRouteId))
+
+        var selectedMethod = eligibility.Value.Methods
+            .FirstOrDefault(method => method.ProviderCurrencyRouteId == request.ProviderCurrencyRouteId);
+        if (selectedMethod is null)
             return Error.Conflict("Checkout.RouteUnavailable", "Selected route is not an eligible Payment Method.");
+
+        var providerName = ProviderName.Create(selectedMethod.ProviderName);
+        if (providerName.IsError) return providerName.Errors;
+
+        var checkoutProvider = capabilities.ResolveCheckoutProvider(providerName.Value);
+        if (checkoutProvider.IsError) return checkoutProvider.Errors;
+        if (!capabilities.SupportsCurrencyRoute(providerName.Value, selectedMethod.IntegrationCurrency,
+                selectedMethod.SettlementCurrency, selectedMethod.PresentmentMode))
+            return Error.Conflict("Checkout.CapabilityUnavailable",
+                "Selected route is not supported by the registered provider capability.");
 
         var intent = await sender.Send(new CreateCheckoutIntent(request.TenantId, request.UserId,
             request.ProductId, request.PriceId, request.ProviderCurrencyRouteId, eligibility.Value.Methods), cancellationToken);
         if (intent.IsError) return intent.Errors;
 
-        var external = await provider.CreateHostedCheckoutAsync(intent.Value.Session.ProviderCurrencyRouteId,
-            intent.Value.Session.Id, intent.Value.LockedPrice, cancellationToken);
+        var external = await checkoutProvider.Value.CreateHostedCheckoutAsync(
+            ToHostedRequest(intent.Value), cancellationToken);
         if (external.IsError) return external.Errors; // Ambiguous outcomes retain the committed Pending intent.
 
-        var stamped = await sender.Send(new StampProviderCheckoutSession(intent.Value.Session.Id, external.Value), cancellationToken);
+        var activeIntent = intent.Value;
+        var activeHosted = external.Value;
+        if (activeHosted.IsExpiredAtProvider)
+        {
+            var expired = await sender.Send(new ExpireCheckoutSession(activeIntent.Session.Id), cancellationToken);
+            if (expired.IsError) return expired.Errors;
+
+            var refreshedIntent = await sender.Send(new CreateCheckoutIntent(request.TenantId, request.UserId,
+                request.ProductId, request.PriceId, request.ProviderCurrencyRouteId, eligibility.Value.Methods), cancellationToken);
+            if (refreshedIntent.IsError) return refreshedIntent.Errors;
+
+            var refreshedExternal = await checkoutProvider.Value.CreateHostedCheckoutAsync(
+                ToHostedRequest(refreshedIntent.Value), cancellationToken);
+            if (refreshedExternal.IsError) return refreshedExternal.Errors;
+            if (refreshedExternal.Value.IsExpiredAtProvider)
+                return Error.Conflict("Checkout.ProviderSessionExpired",
+                    "Fresh provider checkout session was reported expired.");
+
+            activeIntent = refreshedIntent.Value;
+            activeHosted = refreshedExternal.Value;
+        }
+
+        var stamped = await sender.Send(
+            new StampProviderCheckoutSession(activeIntent.Session.Id, activeHosted.ExternalCheckoutId),
+            cancellationToken);
         if (stamped.IsError) return stamped.Errors;
-        return stamped.Value;
+
+        return new CreateCheckoutSessionResult(stamped.Value, activeHosted);
     }
+
+    private static HostedCheckoutRequest ToHostedRequest(CheckoutIntent intent) => new(
+        intent.ProviderAccountId,
+        intent.ProviderName,
+        intent.Environment,
+        intent.ExternalAccountId,
+        intent.CredentialSecretName,
+        intent.Session.ProviderCurrencyRouteId,
+        intent.Session.Id,
+        intent.LockedPrice,
+        intent.IntegrationCurrency,
+        intent.SettlementCurrency,
+        intent.PresentmentMode,
+        intent.ProductTitle,
+        intent.Session.ExternalCheckoutId);
 }
 
-public sealed record CheckoutIntent(CheckoutSession Session, Money LockedPrice);
+public sealed record CheckoutIntent(
+    CheckoutSession Session,
+    Money LockedPrice,
+    Guid ProviderAccountId,
+    string ProviderName,
+    ProviderEnvironment Environment,
+    string ExternalAccountId,
+    string CredentialSecretName,
+    string IntegrationCurrency,
+    string SettlementCurrency,
+    PresentmentMode PresentmentMode,
+    string ProductTitle);
 
 /// <summary>Internal transactional phase; origins must call CreateCheckoutSession instead.</summary>
 public sealed record CreateCheckoutIntent(Guid TenantId, Guid UserId, Guid ProductId, Guid PriceId,
@@ -103,9 +201,18 @@ public sealed class CreateCheckoutIntentHandler(ICheckoutRepository repository, 
 {
     public async Task<ErrorOr<CheckoutIntent>> Handle(CreateCheckoutIntent request, CancellationToken cancellationToken)
     {
+        var product = await repository.GetProductAsync(request.TenantId, request.ProductId, cancellationToken);
+        if (product is null) return Error.NotFound("Product.NotFound", "Product was not found.");
         var price = await repository.GetActivePriceAsync(request.TenantId, request.ProductId, request.PriceId, cancellationToken);
         if (price is null) return Error.Conflict("Checkout.PriceUnavailable", "An active compatible Price is required.");
         if (!request.EligibleMethods.Any(method => method.ProviderCurrencyRouteId == request.ProviderCurrencyRouteId))
+            return Error.Conflict("Checkout.RouteUnavailable", "Selected route is not an eligible Payment Method.");
+
+        var providers = await repository.GetProviderConfigurationsAsync(cancellationToken);
+        var accountRoute = providers
+            .SelectMany(account => account.Routes.Select(route => new { Account = account, Route = route }))
+            .SingleOrDefault(candidate => candidate.Route.Id == request.ProviderCurrencyRouteId);
+        if (accountRoute is null || !accountRoute.Route.IsEnabled || accountRoute.Account.Status != ProviderAccountStatus.Active)
             return Error.Conflict("Checkout.RouteUnavailable", "Selected route is not an eligible Payment Method.");
 
         var pending = await repository.GetPendingSessionAsync(request.UserId, request.ProductId, cancellationToken);
@@ -114,14 +221,36 @@ public sealed class CreateCheckoutIntentHandler(ICheckoutRepository repository, 
             if (pending.TenantId != request.TenantId || pending.PriceId != request.PriceId
                 || pending.ProviderCurrencyRouteId != request.ProviderCurrencyRouteId)
                 return Error.Conflict("Checkout.PendingIntent", "An existing Pending Checkout Session has locked a different Price or route.");
-            return new CheckoutIntent(pending, price.Amount);
+            return new CheckoutIntent(
+                pending,
+                price.Amount,
+                accountRoute.Account.Id,
+                accountRoute.Account.Provider.Value,
+                accountRoute.Account.Environment,
+                accountRoute.Account.ExternalAccountId,
+                accountRoute.Account.CredentialSecretName,
+                accountRoute.Route.IntegrationCurrency,
+                accountRoute.Route.SettlementCurrency,
+                accountRoute.Route.PresentmentMode,
+                product.Title);
         }
 
         var created = CheckoutSession.Create(Guid.NewGuid(), request.TenantId, request.UserId, request.ProductId,
             request.PriceId, request.ProviderCurrencyRouteId, clock.Now);
         if (created.IsError) return created.Errors;
         await repository.AddSessionAsync(created.Value, cancellationToken);
-        return new CheckoutIntent(created.Value, price.Amount);
+        return new CheckoutIntent(
+            created.Value,
+            price.Amount,
+            accountRoute.Account.Id,
+            accountRoute.Account.Provider.Value,
+            accountRoute.Account.Environment,
+            accountRoute.Account.ExternalAccountId,
+            accountRoute.Account.CredentialSecretName,
+            accountRoute.Route.IntegrationCurrency,
+            accountRoute.Route.SettlementCurrency,
+            accountRoute.Route.PresentmentMode,
+            product.Title);
     }
 }
 

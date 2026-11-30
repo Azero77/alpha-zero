@@ -40,7 +40,7 @@ public sealed class CreatePriceHandler(IPriceRepository prices, IClock clock)
     }
 }
 
-public sealed record ArchivePrice(Guid PriceId) : ICommand<Success>, ITransactionalCommand;
+public sealed record ArchivePrice(Guid TenantId, Guid PriceId) : ICommand<Success>, ITransactionalCommand;
 
 public sealed class ArchivePriceHandler(IPriceRepository prices, IClock clock)
     : IRequestHandler<ArchivePrice, ErrorOr<Success>>
@@ -48,7 +48,8 @@ public sealed class ArchivePriceHandler(IPriceRepository prices, IClock clock)
     public async Task<ErrorOr<Success>> Handle(ArchivePrice request, CancellationToken cancellationToken)
     {
         var price = await prices.FindForArchiveAsync(request.PriceId, cancellationToken);
-        if (price is null) return Error.NotFound("Price.NotFound", "Price was not found.");
+        if (price is null || price.TenantId != request.TenantId)
+            return Error.NotFound("Price.NotFound", "Price was not found.");
         var result = price.Archive(clock.Now,
             await prices.HasActiveCheckoutAsync(price.Id, cancellationToken),
             await prices.HasPaidPurchaseAsync(price.Id, cancellationToken));

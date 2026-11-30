@@ -27,6 +27,8 @@ public interface IPurchaseCaptureRepository
     Task<Purchase?> FindPurchaseByMovementAsync(Guid movementId, CancellationToken cancellationToken);
     Task AddPurchaseAsync(Purchase purchase, CancellationToken cancellationToken);
     Task FlushPendingRowsAsync(CancellationToken cancellationToken);
+    Task EnsureAcademyPayableAccountAsync(Guid tenantId, Guid providerAccountId, string currency, DateTime now,
+        CancellationToken cancellationToken);
     Task<IReadOnlyDictionary<LedgerAccountRole, Guid>> GetCaptureAccountsAsync(Guid tenantId, Guid providerAccountId,
         string currency, CancellationToken cancellationToken);
     Task<Guid> AddAuditAsync(Guid tenantId, Guid purchaseId, Guid ledgerEntryId, string action, DateTime occurredAt,
@@ -158,6 +160,8 @@ internal sealed class PersistPurchaseCaptureHandler(
         // The hardened SQL function validates typed FKs immediately; expose these rows inside
         // the still-open transaction before posting, without committing any partial state.
         await repository.FlushPendingRowsAsync(cancellationToken);
+        await repository.EnsureAcademyPayableAccountAsync(session.TenantId, request.Request.ProviderAccountId,
+            request.Gross.Currency, clock.Now, cancellationToken);
         var accounts = await repository.GetCaptureAccountsAsync(session.TenantId, request.Request.ProviderAccountId,
             request.Gross.Currency, cancellationToken);
         if (new[] { LedgerAccountRole.ProviderAsset, LedgerAccountRole.AcademyPayable,
