@@ -58,6 +58,9 @@ public static class DependencyInjection
         services.AddScoped<ICheckoutProvider, ShamCashCheckoutProvider>();
         services.TryAddScoped<ShamCashEventNormalizer>();
         services.AddScoped<IProviderEventNormalizer>(sp => sp.GetRequiredService<ShamCashEventNormalizer>());
+        services.TryAddScoped<ShamCashReconciler>();
+        services.AddScoped<IProviderReconciler>(sp => sp.GetRequiredService<ShamCashReconciler>());
+        services.AddScoped<IProviderSyncRunner>(sp => sp.GetRequiredService<ShamCashReconciler>());
 
         return services;
     }
@@ -79,9 +82,6 @@ public static class DependencyInjection
         services.AddScoped<IPaymentsReadStore, PaymentsReadStore>();
         services.AddScoped<IWebhookStore, WebhookStore>();
         services.AddScoped<IReconciliationStore, ReconciliationStore>();
-        services.AddScoped<ShamCashReconciler>();
-        services.AddScoped<IProviderReconciler>(sp => sp.GetRequiredService<ShamCashReconciler>());
-        services.AddScoped<IProviderSyncRunner>(sp => sp.GetRequiredService<ShamCashReconciler>());
         services.AddScoped<IProviderCapabilityRegistry, ProviderCapabilityRegistry>();
 
         // Register MediatR handlers and validators from the Application assembly
