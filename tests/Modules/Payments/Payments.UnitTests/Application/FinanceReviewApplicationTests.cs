@@ -1,6 +1,8 @@
+using AlphaZero.Modules.Payments.Application.Aftercare;
 using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Finance;
 using AlphaZero.Modules.Payments.Application.Ledger;
+using AlphaZero.Modules.Payments.Domain.Aftercare;
 using AlphaZero.Modules.Payments.Application.Purchases;
 using AlphaZero.Modules.Payments.Domain.Catalog;
 using AlphaZero.Modules.Payments.Domain.Checkout;
@@ -172,6 +174,7 @@ public sealed class FinanceReviewApplicationTests
             services.AddLogging();
             services.AddSingleton<IClock>(Clock);
             services.AddSingleton<IFinanceReviewStore>(Store);
+            services.AddSingleton<IAftercareStore>(new StubAftercareStore());
             services.AddSingleton<ICourseAccessReader>(new StubCourseAccessReader(hasActiveEnrollment));
             services.AddSingleton<ILedgerWriter>(new StubLedgerWriter());
             services.AddSingleton<IPublishEndpoint>(new StubPublishEndpoint());
@@ -196,6 +199,21 @@ public sealed class FinanceReviewApplicationTests
     {
         public Task<Guid> PostAsync(LedgerPosting posting, CancellationToken cancellationToken) =>
             Task.FromResult(posting.Id);
+    }
+
+    private sealed class StubAftercareStore : IAftercareStore
+    {
+        public Task<PurchaseProviderSnapshot?> GetStudentPurchaseWithProviderAsync(Guid tenantId, Guid userId, Guid purchaseId, CancellationToken cancellationToken) => Task.FromResult<PurchaseProviderSnapshot?>(null);
+        public Task<Purchase?> LockPurchaseAsync(Guid purchaseId, CancellationToken cancellationToken) => Task.FromResult<Purchase?>(null);
+        public Task UpdatePurchaseAsync(Purchase purchase, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<RefundabilitySnapshot> GetRefundabilitySnapshotAsync(Guid purchaseId, Guid? excludeRefundId, CancellationToken cancellationToken) => Task.FromResult(new RefundabilitySnapshot(0m, 0m, 0m));
+        public Task<Refund?> GetRefundByReviewCaseAsync(Guid reviewCaseId, CancellationToken cancellationToken) => Task.FromResult<Refund?>(null);
+        public Task<Refund?> LockRefundByReviewCaseAsync(Guid reviewCaseId, CancellationToken cancellationToken) => Task.FromResult<Refund?>(null);
+        public Task AddRefundAsync(Refund refund, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task UpdateRefundAsync(Refund refund, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task LockAcademyPayableAccountAsync(Guid tenantId, Guid providerAccountId, string currency, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task<IReadOnlyDictionary<LedgerAccountRole, Guid>> GetReversalAccountsAsync(Guid tenantId, Guid providerAccountId, string currency, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyDictionary<LedgerAccountRole, Guid>>(new Dictionary<LedgerAccountRole, Guid>());
+        public Task<Guid?> FindLedgerEntryIdByRefundAsync(Guid refundId, CancellationToken cancellationToken) => Task.FromResult<Guid?>(null);
     }
 
     private sealed class StubPublishEndpoint : IPublishEndpoint
