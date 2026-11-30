@@ -129,6 +129,18 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
             ("POST /payments/webhooks/{eventId}/redrive", await _client.PostAsJsonAsync(
                     $"/payments/webhooks/{randomId}/redrive", new { }),
                 "payments:RunReconciliation", "app", "app"),
+            ("POST /payments/reconciliation/run", await _client.PostAsJsonAsync(
+                    "/payments/reconciliation/run", new { kind = "ProviderHealth" }),
+                "payments:RunReconciliation", "app", "app"),
+            ("GET /payments/reconciliation/runs", await _client.GetAsync(
+                    "/payments/reconciliation/runs"),
+                "payments:RunReconciliation", "app", "app"),
+            ("GET /payments/reconciliation/findings", await _client.GetAsync(
+                    "/payments/reconciliation/findings"),
+                "payments:RunReconciliation", "app", "app"),
+            ("POST /payments/reconciliation/findings/{findingId}/resolve", await _client.PostAsJsonAsync(
+                    $"/payments/reconciliation/findings/{randomId}/resolve", new { }),
+                "payments:RunReconciliation", "app", "app"),
             ("GET /payments/unapplied-transactions?tenantId=...", await _client.GetAsync(
                     $"/payments/unapplied-transactions?tenantId={tenantId:D}"),
                 "payments:OpenReview", "tenant", $"tenant/{tenantId:D}"),

@@ -83,6 +83,12 @@ public sealed class ProviderCapabilityRegistryTests
     private sealed class StubReconciler(string providerName) : IProviderReconciler
     {
         public string ProviderName => providerName;
+
+        public Task<ErrorOr<ProviderReconciliationOutcome>> ReconcileAsync(
+            Guid providerAccountId,
+            AlphaZero.Modules.Payments.Domain.Reconciliation.ReconciliationRunKind kind,
+            CancellationToken cancellationToken) =>
+            throw new NotImplementedException();
     }
 
     private sealed class StubRefundProvider(string providerName) : IRefundProvider

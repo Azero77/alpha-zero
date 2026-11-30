@@ -328,6 +328,30 @@ public sealed class ProcessWebhookEventHandler(
     }
 }
 
+public sealed record ApplyNormalizedActionsResult(
+    int AppliedCount,
+    int DuplicateCount,
+    IReadOnlyList<Guid> PurchaseIds);
+
+public sealed record ApplyNormalizedProviderActions(
+    IReadOnlyList<NormalizedWebhookAction> Actions,
+    Guid? WebhookEventId = null) : ICommand<ApplyNormalizedActionsResult>, ITransactionalCommand;
+
+public sealed class ApplyNormalizedProviderActionsHandler(
+    IPurchaseCaptureRepository repository,
+    ILedgerWriter ledgerWriter,
+    IPublishEndpoint publisher,
+    IClock clock) : IRequestHandler<ApplyNormalizedProviderActions, ErrorOr<ApplyNormalizedActionsResult>>
+{
+    public async Task<ErrorOr<ApplyNormalizedActionsResult>> Handle(
+        ApplyNormalizedProviderActions request,
+        CancellationToken cancellationToken)
+    {
+        var executor = new NormalizedActionExecutor(repository, ledgerWriter, publisher, clock);
+        return await executor.ExecuteBatchAsync(request.WebhookEventId, request.Actions, cancellationToken);
+    }
+}
+
 internal sealed record ProcessWebhookBatch(
     Guid EventId,
     IReadOnlyList<NormalizedWebhookAction> Actions) : ICommand<WebhookProcessingResult>, ITransactionalCommand;
@@ -349,40 +373,67 @@ internal sealed class ProcessWebhookBatchHandler(
             or WebhookProcessingOutcome.Duplicate or WebhookProcessingOutcome.Skipped)
             return new WebhookProcessingResult(WebhookProcessingOutcome.Duplicate);
 
-        var anyApplied = false;
-        var anyDuplicate = false;
-        Guid? firstPurchaseId = null;
+        var executor = new NormalizedActionExecutor(repository, ledgerWriter, publisher, clock);
+        var batchResult = await executor.ExecuteBatchAsync(request.EventId, request.Actions, cancellationToken);
+        if (batchResult.IsError)
+            return batchResult.Errors;
 
-        foreach (var action in request.Actions)
+        var outcome = batchResult.Value.AppliedCount > 0
+            ? WebhookProcessingOutcome.Processed
+            : batchResult.Value.DuplicateCount > 0
+                ? WebhookProcessingOutcome.Duplicate
+                : WebhookProcessingOutcome.Skipped;
+
+        await webhooks.MarkOutcomeAsync(request.EventId, outcome, clock.Now, cancellationToken);
+        return new WebhookProcessingResult(outcome, batchResult.Value.PurchaseIds.FirstOrDefault() is var first && first != Guid.Empty ? first : null);
+    }
+}
+
+internal sealed class NormalizedActionExecutor(
+    IPurchaseCaptureRepository repository,
+    ILedgerWriter ledgerWriter,
+    IPublishEndpoint publisher,
+    IClock clock)
+{
+    public async Task<ErrorOr<ApplyNormalizedActionsResult>> ExecuteBatchAsync(
+        Guid? eventId,
+        IReadOnlyList<NormalizedWebhookAction> actions,
+        CancellationToken cancellationToken)
+    {
+        var appliedCount = 0;
+        var duplicateCount = 0;
+        var purchaseIds = new List<Guid>();
+
+        foreach (var action in actions)
         {
             switch (action)
             {
                 case NormalizedWebhookAction.ExactCapture capture:
-                    var captureOutcome = await ApplyExactCaptureAsync(request.EventId, capture, cancellationToken);
+                    var captureOutcome = await ApplyExactCaptureAsync(eventId, capture, cancellationToken);
                     if (captureOutcome.IsError) return captureOutcome.Errors;
-                    firstPurchaseId ??= captureOutcome.Value.Purchase.Id;
-                    if (captureOutcome.Value.IsDuplicate) anyDuplicate = true;
-                    else anyApplied = true;
+                    purchaseIds.Add(captureOutcome.Value.Purchase.Id);
+                    if (captureOutcome.Value.IsDuplicate) duplicateCount++;
+                    else appliedCount++;
                     break;
 
                 case NormalizedWebhookAction.UnappliedReceipt unapplied:
-                    var unappliedOutcome = await ApplyUnappliedReceiptAsync(request.EventId, unapplied, cancellationToken);
+                    var unappliedOutcome = await ApplyUnappliedReceiptAsync(eventId, unapplied, cancellationToken);
                     if (unappliedOutcome.IsError) return unappliedOutcome.Errors;
-                    if (unappliedOutcome.Value) anyApplied = true;
-                    else anyDuplicate = true;
+                    if (unappliedOutcome.Value) appliedCount++;
+                    else duplicateCount++;
                     break;
 
                 case NormalizedWebhookAction.CheckoutExpired expired:
                     var expiredOutcome = await ApplyCheckoutExpiredAsync(expired, cancellationToken);
                     if (expiredOutcome.IsError) return expiredOutcome.Errors;
-                    if (expiredOutcome.Value) anyApplied = true;
+                    if (expiredOutcome.Value) appliedCount++;
                     break;
 
                 case NormalizedWebhookAction.OutgoingTransfer outgoing:
-                    var outgoingOutcome = await ApplyOutgoingTransferAsync(request.EventId, outgoing, cancellationToken);
+                    var outgoingOutcome = await ApplyOutgoingTransferAsync(eventId, outgoing, cancellationToken);
                     if (outgoingOutcome.IsError) return outgoingOutcome.Errors;
-                    if (outgoingOutcome.Value) anyApplied = true;
-                    else anyDuplicate = true;
+                    if (outgoingOutcome.Value) appliedCount++;
+                    else duplicateCount++;
                     break;
 
                 case NormalizedWebhookAction.Ignored:
@@ -393,18 +444,11 @@ internal sealed class ProcessWebhookBatchHandler(
             }
         }
 
-        var outcome = anyApplied
-            ? WebhookProcessingOutcome.Processed
-            : anyDuplicate
-                ? WebhookProcessingOutcome.Duplicate
-                : WebhookProcessingOutcome.Skipped;
-
-        await webhooks.MarkOutcomeAsync(request.EventId, outcome, clock.Now, cancellationToken);
-        return new WebhookProcessingResult(outcome, firstPurchaseId);
+        return new ApplyNormalizedActionsResult(appliedCount, duplicateCount, purchaseIds);
     }
 
     private async Task<ErrorOr<CapturePurchaseResult>> ApplyExactCaptureAsync(
-        Guid eventId,
+        Guid? eventId,
         NormalizedWebhookAction.ExactCapture capture,
         CancellationToken cancellationToken)
     {
@@ -453,7 +497,7 @@ internal sealed class ProcessWebhookBatchHandler(
     }
 
     private async Task<ErrorOr<bool>> ApplyUnappliedReceiptAsync(
-        Guid eventId,
+        Guid? eventId,
         NormalizedWebhookAction.UnappliedReceipt action,
         CancellationToken cancellationToken)
     {
@@ -614,7 +658,7 @@ internal sealed class ProcessWebhookBatchHandler(
     }
 
     private async Task<ErrorOr<bool>> ApplyOutgoingTransferAsync(
-        Guid eventId,
+        Guid? eventId,
         NormalizedWebhookAction.OutgoingTransfer action,
         CancellationToken cancellationToken)
     {

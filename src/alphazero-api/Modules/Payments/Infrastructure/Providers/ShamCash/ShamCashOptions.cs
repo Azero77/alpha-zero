@@ -18,6 +18,16 @@ public sealed class ShamCashOptions
     public double CircuitBreakerFailureRatio { get; set; } = 0.5;
     public int CircuitBreakerSamplingDurationSeconds { get; set; } = 30;
     public int CircuitBreakerBreakDurationSeconds { get; set; } = 15;
+    public bool EnableBackgroundSync { get; set; } = true;
+    public TimeSpan TransactionsSyncInterval { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan StaleInvoiceCheckInterval { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan HealthProbeInterval { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan DailyReconciliationInterval { get; set; } = TimeSpan.FromHours(24);
+    public TimeSpan TransactionsOverlapWindow { get; set; } = TimeSpan.FromMinutes(5);
+    public TimeSpan InitialTransactionsLookback { get; set; } = TimeSpan.FromHours(24);
+    public TimeSpan StalePendingInvoiceAge { get; set; } = TimeSpan.FromMinutes(30);
+    public int TransactionsPageLimit { get; set; } = 100;
+    public int StaleInvoiceBatchLimit { get; set; } = 10;
 
     public Uri GetNormalizedBaseUri()
     {
