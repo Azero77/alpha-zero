@@ -104,6 +104,21 @@ public sealed class WebhookStore(AppDbContext context) : IWebhookStore
             .Take(limit)
             .ToListAsync(cancellationToken);
 
+    public async Task<bool> AccountsMatchEnvelopeAsync(string providerName, ProviderEnvironment environment,
+        IReadOnlyCollection<Guid> providerAccountIds, CancellationToken cancellationToken)
+    {
+        var distinctIds = providerAccountIds.Distinct().ToArray();
+        if (distinctIds.Length == 0) return true;
+
+        var env = environment.ToString();
+        var matchCount = await context.ProviderAccounts.AsNoTracking()
+            .CountAsync(account => distinctIds.Contains(account.Id)
+                && account.ProviderName == providerName
+                && account.Environment == env, cancellationToken);
+
+        return matchCount == distinctIds.Length;
+    }
+
     private static StoredProviderWebhook ToStored(WebhookEventDataModel row, string payload) => new(
         row.Id, row.ProviderName, row.ProviderAccountId, row.ExternalEventId, row.EventType,
         row.ExternalObjectId, Enum.Parse<ProviderEnvironment>(row.Environment), row.Livemode,

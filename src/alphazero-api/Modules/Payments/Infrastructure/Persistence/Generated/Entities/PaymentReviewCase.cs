@@ -19,6 +19,8 @@ public partial class PaymentReviewCaseDataModel
 
     public Guid? ProviderTransactionId { get; set; }
 
+    public Guid? ResolutionProviderTransactionId { get; set; }
+
     public decimal Amount { get; set; }
 
     public string Currency { get; set; } = null!;
@@ -60,6 +62,8 @@ public partial class PaymentReviewCaseDataModel
     public virtual ProviderAccountDataModel ProviderAccount { get; set; } = null!;
 
     public virtual ProviderTransactionDataModel? ProviderTransaction { get; set; }
+
+    public virtual ProviderTransactionDataModel? ResolutionProviderTransaction { get; set; }
 
     public virtual PurchaseDataModel? Purchase { get; set; }
 

@@ -41,6 +41,7 @@ public sealed class LedgerWriter(AppDbContext context) : ILedgerWriter
                 disputeId = posting.DisputeId,
                 paymentReviewCaseId = posting.PaymentReviewCaseId,
                 externalObjectId = posting.ExternalObjectId,
+                createdByUserId = posting.CreatedByUserId,
                 description
             },
             lines = posting.Lines.Select(line => new

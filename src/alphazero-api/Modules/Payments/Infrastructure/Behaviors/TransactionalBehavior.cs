@@ -40,6 +40,7 @@ public class TransactionalBehavior<TRequest, TResponse> : IPipelineBehavior<TReq
             else
             {
                 await transaction.RollbackAsync(cancellationToken);
+                _context.ChangeTracker.Clear();
             }
 
             return result;
@@ -48,6 +49,7 @@ public class TransactionalBehavior<TRequest, TResponse> : IPipelineBehavior<TReq
         {
             _logger.LogError(ex, "Transaction aborted for {Name}: {Message}", typeof(TRequest).Name, ex.Message);
             await transaction.RollbackAsync(cancellationToken);
+            _context.ChangeTracker.Clear();
             throw;
         }
     }

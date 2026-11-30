@@ -136,16 +136,85 @@ public sealed class PurchaseCaptureRepository(AppDbContext context) : IPurchaseC
             .ToDictionary(group => group.Key, group => group.Single().Id);
     }
 
+    public async Task<IReadOnlyDictionary<LedgerAccountRole, Guid>> GetUnappliedAccountsAsync(
+        Guid providerAccountId, string currency, CancellationToken cancellationToken)
+    {
+        var rows = await context.LedgerAccounts.AsNoTracking()
+            .Where(account => account.Currency == currency
+                && account.IsActive
+                && account.ProviderAccountId == providerAccountId
+                && account.TenantId == null
+                && (account.Role == "ProviderAsset" || account.Role == "UnappliedFunds"))
+            .ToListAsync(cancellationToken);
+
+        var result = new Dictionary<LedgerAccountRole, Guid>();
+        foreach (var row in rows)
+        {
+            if (Enum.TryParse<LedgerAccountRole>(row.Role, out var role))
+                result[role] = row.Id;
+        }
+        return result;
+    }
+
     public async Task<Guid> AddAuditAsync(Guid tenantId, Guid purchaseId, Guid ledgerEntryId, string action,
+        DateTime occurredAt, CancellationToken cancellationToken) =>
+        await AddAuditAsync(tenantId, purchaseId, action, JsonSerializer.Serialize(new { ledgerEntryId }), occurredAt,
+            cancellationToken);
+
+    public async Task<Guid> AddAuditAsync(Guid? tenantId, Guid aggregateId, string action, string payloadJson,
         DateTime occurredAt, CancellationToken cancellationToken)
     {
         var auditId = Guid.NewGuid();
         await context.PaymentsAuditLogs.AddAsync(new PaymentsAuditLogDataModel
         {
-            Id = auditId, EventId = Guid.NewGuid(), TenantId = tenantId, AggregateId = purchaseId,
-            Action = action, Payload = JsonSerializer.Serialize(new { ledgerEntryId }), OccurredAt = occurredAt
+            Id = auditId, EventId = Guid.NewGuid(), TenantId = tenantId, AggregateId = aggregateId,
+            Action = action, Payload = payloadJson, OccurredAt = occurredAt
         }, cancellationToken);
         return auditId;
+    }
+
+    public async Task AddReconciliationFindingAsync(Guid? providerAccountId, string runKind, string severity,
+        string findingKind, Guid? aggregateId, string detail, DateTime now, CancellationToken cancellationToken)
+    {
+        var runId = Guid.CreateVersion7();
+        await context.ReconciliationRuns.AddAsync(new ReconciliationRunDataModel
+        {
+            Id = runId,
+            ProviderAccountId = providerAccountId,
+            Kind = runKind,
+            StartedAt = now,
+            FinishedAt = now,
+            Status = "Completed",
+            Counts = JsonSerializer.Serialize(new { findings = 1 }),
+            TriggeredBy = "webhook"
+        }, cancellationToken);
+
+        var trimmedDetail = detail.Length > 1024 ? detail[..1024] : detail;
+        await context.ReconciliationFindings.AddAsync(new ReconciliationFindingDataModel
+        {
+            Id = Guid.CreateVersion7(),
+            RunId = runId,
+            Severity = severity,
+            Kind = findingKind,
+            AggregateId = aggregateId,
+            Detail = trimmedDetail
+        }, cancellationToken);
+    }
+
+    public async Task<bool> IsMovementLinkedToApprovedCaseOrSettlementAsync(Guid movementId,
+        CancellationToken cancellationToken)
+    {
+        var linkedCase = await context.PaymentReviewCases.AsNoTracking()
+            .AnyAsync(c => (c.ProviderTransactionId == movementId || c.ResolutionProviderTransactionId == movementId)
+                && (c.Status == "Approved" || c.Status == "Resolved"), cancellationToken);
+        if (linkedCase) return true;
+
+        var linkedSettlement = await context.Settlements.AsNoTracking()
+            .AnyAsync(s => s.ProviderTransactionId == movementId, cancellationToken);
+        if (linkedSettlement) return true;
+
+        return await context.Refunds.AsNoTracking()
+            .AnyAsync(r => r.ProviderTransactionId == movementId, cancellationToken);
     }
 
     public Task UpdateCheckoutSessionAsync(CheckoutSession session, CancellationToken cancellationToken)

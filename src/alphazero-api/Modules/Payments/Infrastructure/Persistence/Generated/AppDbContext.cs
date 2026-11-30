@@ -381,6 +381,9 @@ public partial class AppDbContext : DbContext
 
             entity.HasIndex(e => e.ProviderTransactionId, "IX_PaymentReviewCases_ProviderTransactionId");
 
+            entity.HasIndex(e => e.ResolutionProviderTransactionId, "IX_PaymentReviewCases_ResolutionProviderTransactionId")
+                .HasFilter("(\"ResolutionProviderTransactionId\" IS NOT NULL)");
+
             entity.HasIndex(e => e.PurchaseId, "IX_PaymentReviewCases_PurchaseId");
 
             entity.HasIndex(e => e.SourceAccountId, "IX_PaymentReviewCases_SourceAccountId");
@@ -392,6 +395,10 @@ public partial class AppDbContext : DbContext
             entity.HasIndex(e => e.ProviderTransactionId, "UQ_PaymentReviewCases_Open_ProviderTransaction")
                 .IsUnique()
                 .HasFilter("((\"ProviderTransactionId\" IS NOT NULL) AND ((\"Status\")::text = 'Open'::text))");
+
+            entity.HasIndex(e => e.ResolutionProviderTransactionId, "UQ_PaymentReviewCases_ResolutionProviderTransactionId")
+                .IsUnique()
+                .HasFilter("(\"ResolutionProviderTransactionId\" IS NOT NULL)");
 
             entity.Property(e => e.Id).ValueGeneratedNever();
             entity.Property(e => e.Amount).HasPrecision(18, 4);
@@ -428,6 +435,11 @@ public partial class AppDbContext : DbContext
                 .HasForeignKey<PaymentReviewCaseDataModel>(d => d.ProviderTransactionId)
                 .OnDelete(DeleteBehavior.Restrict)
                 .HasConstraintName("PaymentReviewCases_ProviderTransactionId_fkey");
+
+            entity.HasOne(d => d.ResolutionProviderTransaction).WithOne(p => p.ResolutionPaymentReviewCase)
+                .HasForeignKey<PaymentReviewCaseDataModel>(d => d.ResolutionProviderTransactionId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("PaymentReviewCases_ResolutionProviderTransactionId_fkey");
 
             entity.HasOne(d => d.Purchase).WithMany(p => p.PaymentReviewCases)
                 .HasForeignKey(d => d.PurchaseId)

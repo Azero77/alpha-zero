@@ -129,4 +129,147 @@ public sealed class FinancialKernelTests
         LedgerPosting.Create(Guid.NewGuid(), LedgerEntryType.Capture, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             Guid.NewGuid(), null, null, null, null, null, null, [debit, mismatchedCredit]).IsError.Should().BeTrue();
     }
+
+    [Fact]
+    public void Unapplied_receipt_posting_balances_provider_asset_and_unapplied_funds_with_description()
+    {
+        var now = DateTime.UtcNow;
+        var providerAccountId = Guid.NewGuid();
+        var txId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        var unappliedId = Guid.NewGuid();
+        var amount = Money.Create(150.00m, "USD").Value;
+
+        var missingDesc = LedgerPostingFactory.UnappliedReceipt(
+            Guid.NewGuid(), providerAccountId, txId, amount, assetId, unappliedId, now, "   ");
+        missingDesc.IsError.Should().BeTrue();
+
+        var posting = LedgerPostingFactory.UnappliedReceipt(
+            Guid.NewGuid(), providerAccountId, txId, amount, assetId, unappliedId, now,
+            "Overpaid ShamCash receipt", "inv-1").Value;
+
+        posting.Type.Should().Be(LedgerEntryType.UnappliedReceipt);
+        posting.TenantId.Should().BeNull();
+        posting.ProviderAccountId.Should().Be(providerAccountId);
+        posting.ProviderTransactionId.Should().Be(txId);
+        posting.ExternalObjectId.Should().Be("inv-1");
+        posting.Description.Should().Be("Overpaid ShamCash receipt");
+        posting.Lines.Should().HaveCount(2);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Debit).AccountRole.Should().Be(LedgerAccountRole.ProviderAsset);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Debit).Amount.Amount.Should().Be(150.00m);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Credit).AccountRole.Should().Be(LedgerAccountRole.UnappliedFunds);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Credit).Amount.Amount.Should().Be(150.00m);
+        posting.Lines.Should().OnlyContain(l => l.TenantId == null);
+    }
+
+    [Fact]
+    public void Apply_unapplied_funds_posting_splits_expected_amount_by_commission_with_exact_remainder()
+    {
+        var now = DateTime.UtcNow;
+        var tenantId = Guid.NewGuid();
+        var providerAccountId = Guid.NewGuid();
+        var txId = Guid.NewGuid();
+        var purchaseId = Guid.NewGuid();
+        var caseId = Guid.NewGuid();
+
+        var posting = LedgerPostingFactory.ApplyUnappliedFunds(
+            Guid.NewGuid(), tenantId, providerAccountId, txId, purchaseId, caseId,
+            Money.Create(101m, "JPY").Value, 0.25m,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), now).Value;
+
+        posting.Type.Should().Be(LedgerEntryType.ApplyUnappliedFunds);
+        posting.TenantId.Should().Be(tenantId);
+        posting.PurchaseId.Should().Be(purchaseId);
+        posting.PaymentReviewCaseId.Should().Be(caseId);
+        posting.Lines.Single(l => l.AccountRole == LedgerAccountRole.UnappliedFunds && l.Direction == LedgerDirection.Debit)
+            .Amount.Amount.Should().Be(101m);
+        posting.Lines.Single(l => l.AccountRole == LedgerAccountRole.PlatformRevenue && l.Direction == LedgerDirection.Credit)
+            .Amount.Amount.Should().Be(25m);
+        posting.Lines.Single(l => l.AccountRole == LedgerAccountRole.AcademyPayable && l.Direction == LedgerDirection.Credit)
+            .Amount.Amount.Should().Be(76m);
+        posting.Lines.Should().OnlyContain(l => l.TenantId == tenantId);
+
+        LedgerPostingFactory.ApplyUnappliedFunds(
+            Guid.NewGuid(), tenantId, providerAccountId, txId, purchaseId, caseId,
+            Money.Create(100m, "USD").Value, 1.5m,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), now).IsError.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Return_unapplied_funds_posting_debits_unapplied_funds_and_credits_provider_asset()
+    {
+        var now = DateTime.UtcNow;
+        var providerAccountId = Guid.NewGuid();
+        var outgoingTxId = Guid.NewGuid();
+        var caseId = Guid.NewGuid();
+
+        var posting = LedgerPostingFactory.ReturnUnappliedFunds(
+            Guid.NewGuid(), providerAccountId, outgoingTxId, caseId,
+            Money.Create(20.00m, "USD").Value, Guid.NewGuid(), Guid.NewGuid(), now).Value;
+
+        posting.Type.Should().Be(LedgerEntryType.ReturnUnappliedFunds);
+        posting.TenantId.Should().BeNull();
+        posting.ProviderTransactionId.Should().Be(outgoingTxId);
+        posting.PaymentReviewCaseId.Should().Be(caseId);
+        posting.Lines.Should().HaveCount(2);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Debit).AccountRole.Should().Be(LedgerAccountRole.UnappliedFunds);
+        posting.Lines.Single(l => l.Direction == LedgerDirection.Credit).AccountRole.Should().Be(LedgerAccountRole.ProviderAsset);
+        posting.Lines.Should().OnlyContain(l => l.TenantId == null);
+    }
+
+    [Fact]
+    public void Refund_reversal_posting_reverses_pro_rata_and_includes_refunded_fee_only_when_positive()
+    {
+        var now = DateTime.UtcNow;
+        var tenantId = Guid.NewGuid();
+        var providerAccountId = Guid.NewGuid();
+        var txId = Guid.NewGuid();
+        var purchaseId = Guid.NewGuid();
+        var refundId = Guid.NewGuid();
+
+        var noFeePosting = LedgerPostingFactory.RefundReversal(
+            Guid.NewGuid(), tenantId, providerAccountId, txId, purchaseId, refundId,
+            Money.Create(60.00m, "USD").Value, Money.Create(0m, "USD", allowZero: true).Value, 0.25m,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), now).Value;
+
+        noFeePosting.Type.Should().Be(LedgerEntryType.RefundReversal);
+        noFeePosting.RefundId.Should().Be(refundId);
+        noFeePosting.Lines.Should().HaveCount(3);
+        noFeePosting.Lines.Single(l => l.AccountRole == LedgerAccountRole.AcademyPayable && l.Direction == LedgerDirection.Debit)
+            .Amount.Amount.Should().Be(45.00m);
+        noFeePosting.Lines.Single(l => l.AccountRole == LedgerAccountRole.PlatformRevenue && l.Direction == LedgerDirection.Debit)
+            .Amount.Amount.Should().Be(15.00m);
+        noFeePosting.Lines.Single(l => l.AccountRole == LedgerAccountRole.ProviderAsset && l.Direction == LedgerDirection.Credit)
+            .Amount.Amount.Should().Be(60.00m);
+
+        var withFeePosting = LedgerPostingFactory.RefundReversal(
+            Guid.NewGuid(), tenantId, providerAccountId, txId, purchaseId, refundId,
+            Money.Create(60.00m, "USD").Value, Money.Create(1.50m, "USD", allowZero: true).Value, 0.25m,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), now).Value;
+
+        withFeePosting.Lines.Should().HaveCount(5);
+        withFeePosting.Lines.Single(l => l.AccountRole == LedgerAccountRole.ProviderAsset && l.Direction == LedgerDirection.Debit)
+            .Amount.Amount.Should().Be(1.50m);
+        withFeePosting.Lines.Single(l => l.AccountRole == LedgerAccountRole.ProviderFees && l.Direction == LedgerDirection.Credit)
+            .Amount.Amount.Should().Be(1.50m);
+    }
+
+    [Fact]
+    public void Ledger_posting_carries_created_by_user_id_for_manual_adjustments()
+    {
+        var caseId = Guid.NewGuid();
+        var actorId = Guid.NewGuid();
+        var debit = new LedgerLine(Guid.NewGuid(), Guid.NewGuid(), LedgerAccountRole.ProviderFees,
+            LedgerDirection.Debit, Money.Create(5m, "USD").Value);
+        var credit = new LedgerLine(Guid.NewGuid(), Guid.NewGuid(), LedgerAccountRole.PlatformRevenue,
+            LedgerDirection.Credit, Money.Create(5m, "USD").Value);
+
+        LedgerPosting.Create(Guid.NewGuid(), LedgerEntryType.ManualAdjustment, null, null, null,
+            null, null, null, null, caseId, null, null, [debit, credit], "Fee correction").IsError.Should().BeTrue();
+
+        var valid = LedgerPosting.Create(Guid.NewGuid(), LedgerEntryType.ManualAdjustment, null, null, null,
+            null, null, null, null, caseId, null, null, [debit, credit], "Fee correction", actorId);
+        valid.IsError.Should().BeFalse();
+        valid.Value.CreatedByUserId.Should().Be(actorId);
+    }
 }
