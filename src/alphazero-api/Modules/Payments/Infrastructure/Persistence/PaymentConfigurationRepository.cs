@@ -47,9 +47,52 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
     public Task<bool> ProviderExistsAsync(ProviderName provider, CancellationToken cancellationToken) =>
         context.PaymentProviders.AnyAsync(candidate => candidate.Name == provider.Value && candidate.IsEnabled, cancellationToken);
 
-    public Task<bool> HasStructuralLedgerAccountsAsync(Guid providerAccountId, CancellationToken cancellationToken) =>
-        context.LedgerAccounts.AnyAsync(account => account.ProviderAccountId == providerAccountId
-            && account.Role == "ProviderAsset", cancellationToken);
+    public async Task<IReadOnlyList<string>> GetEnabledProviderNamesAsync(CancellationToken cancellationToken) =>
+        await context.PaymentProviders.AsNoTracking()
+            .Where(provider => provider.IsEnabled)
+            .Select(provider => provider.Name)
+            .ToListAsync(cancellationToken);
+
+    public async Task EnsureAcademyPayableAccountsAsync(Guid tenantId, DateTime now, CancellationToken cancellationToken)
+    {
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "Payments"."LedgerAccounts"
+                ("Id", "Name", "Role", "Type", "Currency", "TenantId", "ProviderAccountId", "IsActive", "CreatedAt")
+            SELECT gen_random_uuid(), 'Academy Payable', 'AcademyPayable', 'Liability', r."SettlementCurrency", {tenantId}, r."ProviderAccountId", true, {now}
+            FROM (
+                SELECT DISTINCT "ProviderAccountId", "SettlementCurrency"
+                FROM "Payments"."ProviderCurrencyRoutes"
+                WHERE "IsEnabled" = true
+            ) r
+            ON CONFLICT ("TenantId", "ProviderAccountId", "Currency")
+                WHERE "Role" = 'AcademyPayable'
+            DO NOTHING;
+            """, cancellationToken);
+    }
+
+    public async Task EnsureStructuralLedgerAccountsAsync(Guid providerAccountId, ProviderName provider, string currency,
+        DateTime now, CancellationToken cancellationToken)
+    {
+        var assetName = provider.Value switch
+        {
+            "sham-cash" => "ShamCash Wallet",
+            "stripe" => "Stripe Clearing",
+            _ => $"{provider.Value} Asset"
+        };
+
+        await context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "Payments"."LedgerAccounts"
+                ("Id", "Name", "Role", "Type", "Currency", "TenantId", "ProviderAccountId", "IsActive", "CreatedAt")
+            VALUES
+                ({Guid.CreateVersion7()}, {assetName}, 'ProviderAsset', 'Asset', {currency}, NULL, {providerAccountId}, true, {now}),
+                ({Guid.CreateVersion7()}, 'Platform Revenue', 'PlatformRevenue', 'Income', {currency}, NULL, {providerAccountId}, true, {now}),
+                ({Guid.CreateVersion7()}, 'Provider Fees', 'ProviderFees', 'Expense', {currency}, NULL, {providerAccountId}, true, {now}),
+                ({Guid.CreateVersion7()}, 'Unapplied Funds', 'UnappliedFunds', 'Liability', {currency}, NULL, {providerAccountId}, true, {now})
+            ON CONFLICT ("Role", "ProviderAccountId", "Currency")
+                WHERE "TenantId" IS NULL AND "ProviderAccountId" IS NOT NULL
+            DO NOTHING;
+            """, cancellationToken);
+    }
 
     public async Task<ProviderConfiguration?> GetProviderConfigurationAsync(Guid providerAccountId, CancellationToken cancellationToken)
     {
@@ -103,8 +146,20 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
             }
             else
             {
+                routeRow.SettlementCurrency = route.SettlementCurrency;
+                routeRow.PresentmentMode = route.PresentmentMode.ToString();
                 routeRow.IsEnabled = route.IsEnabled;
+                routeRow.ShortHoldDays = route.ShortHoldDays;
+                routeRow.ReserveRate = route.ReserveRate;
+                routeRow.DisputeHoldDays = route.DisputeHoldDays;
+                routeRow.RequiresDailyReconciliation = route.RequiresDailyReconciliation;
+                context.Entry(routeRow).Property(candidate => candidate.SettlementCurrency).IsModified = true;
+                context.Entry(routeRow).Property(candidate => candidate.PresentmentMode).IsModified = true;
                 context.Entry(routeRow).Property(candidate => candidate.IsEnabled).IsModified = true;
+                context.Entry(routeRow).Property(candidate => candidate.ShortHoldDays).IsModified = true;
+                context.Entry(routeRow).Property(candidate => candidate.ReserveRate).IsModified = true;
+                context.Entry(routeRow).Property(candidate => candidate.DisputeHoldDays).IsModified = true;
+                context.Entry(routeRow).Property(candidate => candidate.RequiresDailyReconciliation).IsModified = true;
             }
         }
         return Task.CompletedTask;

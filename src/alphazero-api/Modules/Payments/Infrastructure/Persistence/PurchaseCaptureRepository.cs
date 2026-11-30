@@ -106,6 +106,18 @@ public sealed class PurchaseCaptureRepository(AppDbContext context) : IPurchaseC
     public Task FlushPendingRowsAsync(CancellationToken cancellationToken) =>
         context.SaveChangesAsync(cancellationToken);
 
+    public Task EnsureAcademyPayableAccountAsync(Guid tenantId, Guid providerAccountId, string currency, DateTime now,
+        CancellationToken cancellationToken) =>
+        context.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "Payments"."LedgerAccounts"
+                ("Id", "Name", "Role", "Type", "Currency", "TenantId", "ProviderAccountId", "IsActive", "CreatedAt")
+            VALUES
+                ({Guid.CreateVersion7()}, 'Academy Payable', 'AcademyPayable', 'Liability', {currency}, {tenantId}, {providerAccountId}, true, {now})
+            ON CONFLICT ("TenantId", "ProviderAccountId", "Currency")
+                WHERE "Role" = 'AcademyPayable'
+            DO NOTHING;
+            """, cancellationToken);
+
     public async Task<IReadOnlyDictionary<LedgerAccountRole, Guid>> GetCaptureAccountsAsync(Guid tenantId,
         Guid providerAccountId, string currency, CancellationToken cancellationToken)
     {

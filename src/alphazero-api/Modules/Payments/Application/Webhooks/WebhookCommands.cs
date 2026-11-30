@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Purchases;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Application;
@@ -59,11 +60,6 @@ public interface IProviderEventNormalizer
         CancellationToken cancellationToken);
 }
 
-public interface IProviderEventNormalizerRegistry
-{
-    ErrorOr<IProviderEventNormalizer> Resolve(string providerName);
-}
-
 public sealed record WebhookIngestResult(Guid EventId, bool IsNew);
 
 public interface IWebhookStore
@@ -82,13 +78,15 @@ public sealed record ReceiveProviderWebhook(string ProviderName, IReadOnlyDictio
     byte[] RawBody) : ICommand<WebhookIngestResult>;
 
 /// <summary>Signature verification runs before the transactional ingest phase and before any write.</summary>
-public sealed class ReceiveProviderWebhookHandler(IProviderEventNormalizerRegistry normalizers, ISender sender, IClock clock)
+public sealed class ReceiveProviderWebhookHandler(IProviderCapabilityRegistry capabilities, ISender sender, IClock clock)
     : IRequestHandler<ReceiveProviderWebhook, ErrorOr<WebhookIngestResult>>
 {
     public async Task<ErrorOr<WebhookIngestResult>> Handle(ReceiveProviderWebhook request,
         CancellationToken cancellationToken)
     {
-        var normalizer = normalizers.Resolve(request.ProviderName);
+        var provider = ProviderName.Create(request.ProviderName);
+        if (provider.IsError) return provider.Errors;
+        var normalizer = capabilities.ResolveEventNormalizer(provider.Value);
         if (normalizer.IsError) return normalizer.Errors;
 
         var verified = await normalizer.Value.VerifyAsync(request.Headers, request.RawBody, cancellationToken);
@@ -143,7 +141,7 @@ public sealed record WebhookProcessingResult(WebhookProcessingOutcome Outcome, G
 
 public sealed record ProcessWebhookEvent(Guid EventId) : ICommand<WebhookProcessingResult>;
 
-public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderEventNormalizerRegistry normalizers,
+public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderCapabilityRegistry capabilities,
     ISender sender) : IRequestHandler<ProcessWebhookEvent, ErrorOr<WebhookProcessingResult>>
 {
     public async Task<ErrorOr<WebhookProcessingResult>> Handle(ProcessWebhookEvent request,
@@ -155,7 +153,9 @@ public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderEve
             or WebhookProcessingOutcome.Duplicate or WebhookProcessingOutcome.Skipped)
             return new WebhookProcessingResult(webhook.ProcessingOutcome.Value);
 
-        var normalizer = normalizers.Resolve(webhook.ProviderName);
+        var provider = ProviderName.Create(webhook.ProviderName);
+        if (provider.IsError) return await FailAsync(request.EventId, provider.Errors, cancellationToken);
+        var normalizer = capabilities.ResolveEventNormalizer(provider.Value);
         if (normalizer.IsError) return await FailAsync(request.EventId, normalizer.Errors, cancellationToken);
         var normalized = await normalizer.Value.NormalizeCaptureAsync(webhook, cancellationToken);
         if (normalized.IsError) return await FailAsync(request.EventId, normalized.Errors, cancellationToken);
