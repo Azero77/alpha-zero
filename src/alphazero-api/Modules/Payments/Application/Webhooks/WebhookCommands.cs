@@ -501,13 +501,13 @@ internal sealed class ProcessWebhookBatchHandler(
             return false;
         }
 
-        await repository.AddMovementAsync(movement.Value, cancellationToken);
-        await repository.FlushPendingRowsAsync(cancellationToken);
-
         var accounts = await repository.GetUnappliedAccountsAsync(action.ProviderAccountId, amount.Value.Currency, cancellationToken);
         if (!accounts.ContainsKey(LedgerAccountRole.ProviderAsset) || !accounts.ContainsKey(LedgerAccountRole.UnappliedFunds))
             return Error.Conflict("Webhook.StructuralAccountsMissing",
                 "Required structural Ledger accounts for UnappliedReceipt are not provisioned.");
+
+        await repository.AddMovementAsync(movement.Value, cancellationToken);
+        await repository.FlushPendingRowsAsync(cancellationToken);
 
         var posting = LedgerPostingFactory.UnappliedReceipt(
             Guid.CreateVersion7(),
@@ -642,10 +642,21 @@ internal sealed class ProcessWebhookBatchHandler(
         var existing = await repository.FindMovementAsync(action.ProviderAccountId, action.ExternalTransactionId, cancellationToken);
         if (existing is not null)
         {
-            if (!PurchaseCaptureExecutor.MovementMatches(existing, movement.Value))
-                return Error.Conflict("Webhook.MovementDisagrees",
-                    "A Provider Transaction with this identity has different immutable money facts.");
-            return false;
+            if (PurchaseCaptureExecutor.MovementMatches(existing, movement.Value))
+                return false;
+
+            if (existing.Direction == ProviderTransactionDirection.Outgoing
+                && existing.Type == ProviderTransactionType.Refund
+                && existing.Amount == movement.Value.Amount
+                && existing.Fee == movement.Value.Fee
+                && Math.Abs((existing.OccurredAt - movement.Value.OccurredAt).Ticks) < TimeSpan.TicksPerMicrosecond
+                && await repository.IsMovementLinkedToApprovedCaseOrSettlementAsync(existing.Id, cancellationToken))
+            {
+                return false;
+            }
+
+            return Error.Conflict("Webhook.MovementDisagrees",
+                "A Provider Transaction with this identity has different immutable money facts.");
         }
 
         await repository.AddMovementAsync(movement.Value, cancellationToken);

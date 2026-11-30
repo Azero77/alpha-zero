@@ -129,6 +129,61 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
             ("POST /payments/webhooks/{eventId}/redrive", await _client.PostAsJsonAsync(
                     $"/payments/webhooks/{randomId}/redrive", new { }),
                 "payments:RunReconciliation", "app", "app"),
+            ("GET /payments/unapplied-transactions?tenantId=...", await _client.GetAsync(
+                    $"/payments/unapplied-transactions?tenantId={tenantId:D}"),
+                "payments:OpenReview", "tenant", $"tenant/{tenantId:D}"),
+            ("GET /payments/unapplied-transactions (platform)", await _client.GetAsync(
+                    "/payments/unapplied-transactions"),
+                "payments:OpenReview", "app", "app"),
+            ("GET /payments/review-cases?tenantId=...", await _client.GetAsync(
+                    $"/payments/review-cases?tenantId={tenantId:D}"),
+                "payments:OpenReview", "tenant", $"tenant/{tenantId:D}"),
+            ("GET /payments/review-cases/{caseId}?tenantId=...", await _client.GetAsync(
+                    $"/payments/review-cases/{randomId}?tenantId={tenantId:D}"),
+                "payments:OpenReview", "tenant", $"tenant/{tenantId:D}"),
+            ("POST /payments/review-cases (tenant)", await _client.PostAsJsonAsync(
+                    "/payments/review-cases",
+                    new
+                    {
+                        tenantId,
+                        type = "ApplyUnappliedFunds",
+                        providerAccountId = randomId,
+                        providerTransactionId = Guid.NewGuid(),
+                        checkoutSessionId = Guid.NewGuid(),
+                        amount = 50m,
+                        currency = "USD",
+                        evidenceReference = "ev-perm-tenant"
+                    }),
+                "payments:OpenReview", "tenant", $"tenant/{tenantId:D}"),
+            ("POST /payments/review-cases (unmatched platform)", await _client.PostAsJsonAsync(
+                    "/payments/review-cases",
+                    new
+                    {
+                        type = "UnappliedReturn",
+                        providerAccountId = randomId,
+                        providerTransactionId = Guid.NewGuid(),
+                        amount = 50m,
+                        currency = "USD",
+                        evidenceReference = "ev-perm-platform"
+                    }),
+                "payments:OpenReview", "app", "app"),
+            ("POST /payments/review-cases/{caseId}/decide", await _client.PostAsJsonAsync(
+                    $"/payments/review-cases/{randomId}/decide",
+                    new { approve = true }),
+                "payments:ApproveReview", "app", "app"),
+            ("POST /payments/review-cases/{caseId}/resolve-apply", await _client.PostAsJsonAsync(
+                    $"/payments/review-cases/{randomId}/resolve-apply",
+                    new { }),
+                "payments:ApproveReview", "app", "app"),
+            ("POST /payments/review-cases/{caseId}/resolve-return", await _client.PostAsJsonAsync(
+                    $"/payments/review-cases/{randomId}/resolve-return",
+                    new
+                    {
+                        externalTransactionId = "out-perm-1",
+                        occurredAt = DateTime.UtcNow,
+                        evidenceReference = "ev-perm-return"
+                    }),
+                "payments:ApproveReview", "app", "app"),
         };
 
         foreach (var (route, response, _, _, _) in responses)
@@ -165,6 +220,13 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         var disableRoute = await _client.PostAsJsonAsync(
             $"/payments/provider-accounts/{missingId}/routes/{Guid.NewGuid()}/disable", new { });
         var redrive = await _client.PostAsJsonAsync($"/payments/webhooks/{missingId}/redrive", new { });
+        var unapplied = await _client.GetAsync("/payments/unapplied-transactions");
+        var reviewCases = await _client.GetAsync("/payments/review-cases");
+        var getReviewCase = await _client.GetAsync($"/payments/review-cases/{missingId}");
+        var decideCase = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/decide", new { approve = true });
+        var resolveApply = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/resolve-apply", new { });
+        var resolveReturn = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/resolve-return",
+            new { externalTransactionId = "out-missing", occurredAt = DateTime.UtcNow, evidenceReference = "ev" });
 
         products.StatusCode.Should().Be(HttpStatusCode.OK);
         createPrice.StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -175,6 +237,12 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         addRoute.StatusCode.Should().Be(HttpStatusCode.NotFound);
         disableRoute.StatusCode.Should().Be(HttpStatusCode.NotFound);
         redrive.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        unapplied.StatusCode.Should().Be(HttpStatusCode.OK);
+        reviewCases.StatusCode.Should().Be(HttpStatusCode.OK);
+        getReviewCase.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        decideCase.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        resolveApply.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        resolveReturn.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     [Fact]

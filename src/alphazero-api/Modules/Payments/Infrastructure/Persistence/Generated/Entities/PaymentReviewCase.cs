@@ -15,6 +15,14 @@ public partial class PaymentReviewCaseDataModel
 
     public Guid? CheckoutSessionId { get; set; }
 
+    public Guid? TargetUserId { get; set; }
+
+    public Guid? TargetProductId { get; set; }
+
+    public Guid? TargetPriceId { get; set; }
+
+    public Guid? TargetProviderCurrencyRouteId { get; set; }
+
     public Guid? PurchaseId { get; set; }
 
     public Guid? ProviderTransactionId { get; set; }
@@ -66,6 +74,12 @@ public partial class PaymentReviewCaseDataModel
     public virtual ProviderTransactionDataModel? ResolutionProviderTransaction { get; set; }
 
     public virtual PurchaseDataModel? Purchase { get; set; }
+
+    public virtual ProductDataModel? TargetProduct { get; set; }
+
+    public virtual PriceDataModel? TargetPrice { get; set; }
+
+    public virtual ProviderCurrencyRouteDataModel? TargetProviderCurrencyRoute { get; set; }
 
     public virtual ICollection<RefundDataModel> Refunds { get; set; } = new List<RefundDataModel>();
 

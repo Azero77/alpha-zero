@@ -388,6 +388,15 @@ public partial class AppDbContext : DbContext
 
             entity.HasIndex(e => e.SourceAccountId, "IX_PaymentReviewCases_SourceAccountId");
 
+            entity.HasIndex(e => e.TargetProductId, "IX_PaymentReviewCases_TargetProductId")
+                .HasFilter("(\"TargetProductId\" IS NOT NULL)");
+
+            entity.HasIndex(e => e.TargetPriceId, "IX_PaymentReviewCases_TargetPriceId")
+                .HasFilter("(\"TargetPriceId\" IS NOT NULL)");
+
+            entity.HasIndex(e => e.TargetProviderCurrencyRouteId, "IX_PaymentReviewCases_TargetProviderCurrencyRouteId")
+                .HasFilter("(\"TargetProviderCurrencyRouteId\" IS NOT NULL)");
+
             entity.HasIndex(e => e.PayableAccountId, "UQ_PaymentReviewCases_InFlightSettlement")
                 .IsUnique()
                 .HasFilter("(((\"Type\")::text = 'Settlement'::text) AND ((\"Status\")::text = ANY ((ARRAY['Open'::character varying, 'Approved'::character varying])::text[])))");
@@ -450,6 +459,21 @@ public partial class AppDbContext : DbContext
                 .HasForeignKey(d => d.SourceAccountId)
                 .OnDelete(DeleteBehavior.Restrict)
                 .HasConstraintName("PaymentReviewCases_SourceAccountId_fkey");
+
+            entity.HasOne(d => d.TargetProduct).WithMany()
+                .HasForeignKey(d => d.TargetProductId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("PaymentReviewCases_TargetProductId_fkey");
+
+            entity.HasOne(d => d.TargetPrice).WithMany()
+                .HasForeignKey(d => d.TargetPriceId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("PaymentReviewCases_TargetPriceId_fkey");
+
+            entity.HasOne(d => d.TargetProviderCurrencyRoute).WithMany()
+                .HasForeignKey(d => d.TargetProviderCurrencyRouteId)
+                .OnDelete(DeleteBehavior.Restrict)
+                .HasConstraintName("PaymentReviewCases_TargetProviderCurrencyRouteId_fkey");
         });
 
         modelBuilder.Entity<PaymentsAuditLogDataModel>(entity =>

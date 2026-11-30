@@ -63,9 +63,12 @@ public sealed class PaymentsSchemaTests : IAsyncLifetime
             .Should().Equal(
                 PaymentsSqlMigrationRunner.InitialMigrationId,
                 "20261121181625_AddPaymentsOutboxTables",
-                PaymentsSqlMigrationRunner.Slice3MigrationId);
+                PaymentsSqlMigrationRunner.Slice3MigrationId,
+                PaymentsSqlMigrationRunner.Slice3ApplyUnappliedTargetIntentMigrationId);
         (await ScalarAsync<bool>(connection, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'Payments' AND table_name = 'PaymentReviewCases' AND column_name = 'ResolutionProviderTransactionId' AND is_nullable = 'YES');"))
             .Should().BeTrue();
+        (await ScalarAsync<long>(connection, "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'Payments' AND table_name = 'PaymentReviewCases' AND column_name IN ('TargetUserId','TargetProductId','TargetPriceId','TargetProviderCurrencyRouteId') AND is_nullable = 'YES';"))
+            .Should().Be(4);
         (await ScalarAsync<bool>(connection, "SELECT to_regclass('\"Payments\".\"UQ_PaymentReviewCases_ResolutionProviderTransactionId\"') IS NOT NULL;"))
             .Should().BeTrue();
         (await ScalarAsync<long>(connection, "SELECT count(*) FROM \"Payments\".\"Currencies\";"))
@@ -487,6 +490,61 @@ public sealed class PaymentsSchemaTests : IAsyncLifetime
         await ThrowsPostgresAsync(connection,
             "INSERT INTO \"Payments\".\"ProviderTransactions\" (\"Id\",\"ProviderAccountId\",\"WebhookEventId\",\"ExternalTransactionId\",\"Type\",\"Direction\",\"Amount\",\"Currency\",\"OccurredAt\") VALUES (@id,@st1,@evt,'tx-bad-provider','Transfer','Incoming',10.00,'USD',@now);",
             "23514", ("id", Guid.NewGuid()), ("st1", stripeLive), ("evt", batchEventId), ("now", now));
+    }
+
+    [Fact]
+    public async Task Slice3_apply_unapplied_target_intent_columns_enforce_type_check_and_immutability()
+    {
+        await PaymentsSqlMigrationRunner.ApplyAsync(ConnectionString);
+        await using var connection = await OpenAsync();
+        var now = DateTimeOffset.UtcNow;
+
+        var tenantId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var productId = Guid.NewGuid();
+        var priceId = Guid.NewGuid();
+        var providerAccount = Guid.NewGuid();
+        var routeId = Guid.NewGuid();
+        var txId = Guid.NewGuid();
+        var makerId = Guid.NewGuid();
+        var checkerId = Guid.NewGuid();
+
+        await ExecuteAsync(connection, """
+            INSERT INTO "Payments"."ProviderAccounts" ("Id","ProviderName","Environment","ExternalAccountId","Status","CredentialSecretName","WebhookSecretName","CreatedAt")
+            VALUES (@provider,'sham-cash','Test','sc-target-intent','Active','ssm/sc','ssm/sc-hook',@now);
+            INSERT INTO "Payments"."ProviderCurrencyRoutes" ("Id","ProviderAccountId","IntegrationCurrency","SettlementCurrency","PresentmentMode","IsEnabled","ShortHoldDays","ReserveRate","DisputeHoldDays","RequiresDailyReconciliation")
+            VALUES (@route,@provider,'USD','USD','Exact',true,0,0,0,true);
+            INSERT INTO "Payments"."Products" ("Id","TenantId","ItemType","ItemId","ParentContainerId","TargetResourceArn","Title","SourceAvailability","SourceVersion","CreatedAt")
+            VALUES (@product,@tenant,'CoursePlan',@plan,@course,'az:course:target','Course','Available',1,@now);
+            INSERT INTO "Payments"."Prices" ("Id","TenantId","ProductId","Amount","Currency","IsActive","CreatedByUserId","CreatedAt")
+            VALUES (@price,@tenant,@product,40.00,'USD',true,@maker,@now);
+            INSERT INTO "Payments"."ProviderTransactions" ("Id","ProviderAccountId","ExternalTransactionId","Type","Direction","Amount","Currency","OccurredAt")
+            VALUES (@tx,@provider,'sc-unmatched-1','Transfer','Incoming',40.00,'USD',@now);
+            """, ("provider", providerAccount), ("route", routeId), ("product", productId), ("tenant", tenantId),
+            ("plan", Guid.NewGuid()), ("course", Guid.NewGuid()), ("price", priceId), ("maker", makerId),
+            ("tx", txId), ("now", now));
+
+        // Partial target intent fails CK_PaymentReviewCases_ApplyUnappliedTargetIntent
+        await ThrowsPostgresAsync(connection,
+            "INSERT INTO \"Payments\".\"PaymentReviewCases\" (\"Id\",\"TenantId\",\"ProviderAccountId\",\"ProviderTransactionId\",\"TargetUserId\",\"Amount\",\"Currency\",\"Type\",\"Status\",\"OpenedByUserId\",\"EvidenceReference\",\"CreatedAt\") VALUES (@id,@tenant,@provider,@tx,@user,40.00,'USD','ApplyUnappliedFunds','Open',@maker,'ev-partial',@now);",
+            "23514", ("id", Guid.NewGuid()), ("tenant", tenantId), ("provider", providerAccount), ("tx", txId), ("user", userId), ("maker", makerId), ("now", now));
+
+        // Non-ApplyUnappliedFunds cannot set target columns
+        await ThrowsPostgresAsync(connection,
+            "INSERT INTO \"Payments\".\"PaymentReviewCases\" (\"Id\",\"TenantId\",\"ProviderAccountId\",\"ProviderTransactionId\",\"TargetUserId\",\"TargetProductId\",\"TargetPriceId\",\"TargetProviderCurrencyRouteId\",\"Amount\",\"Currency\",\"Type\",\"Status\",\"OpenedByUserId\",\"EvidenceReference\",\"CreatedAt\") VALUES (@id,@tenant,@provider,@tx,@user,@product,@price,@route,40.00,'USD','UnappliedReturn','Open',@maker,'ev-wrong-type',@now);",
+            "23514", ("id", Guid.NewGuid()), ("tenant", tenantId), ("provider", providerAccount), ("tx", txId),
+            ("user", userId), ("product", productId), ("price", priceId), ("route", routeId), ("maker", makerId), ("now", now));
+
+        // Valid wholly unmatched ApplyUnappliedFunds inserts and target fields are immutable
+        var caseId = Guid.NewGuid();
+        await ExecuteAsync(connection,
+            "INSERT INTO \"Payments\".\"PaymentReviewCases\" (\"Id\",\"TenantId\",\"ProviderAccountId\",\"ProviderTransactionId\",\"TargetUserId\",\"TargetProductId\",\"TargetPriceId\",\"TargetProviderCurrencyRouteId\",\"Amount\",\"Currency\",\"Type\",\"Status\",\"OpenedByUserId\",\"EvidenceReference\",\"CreatedAt\") VALUES (@id,@tenant,@provider,@tx,@user,@product,@price,@route,40.00,'USD','ApplyUnappliedFunds','Open',@maker,'ev-valid',@now);",
+            ("id", caseId), ("tenant", tenantId), ("provider", providerAccount), ("tx", txId),
+            ("user", userId), ("product", productId), ("price", priceId), ("route", routeId), ("maker", makerId), ("now", now));
+
+        await ThrowsPostgresAsync(connection,
+            "UPDATE \"Payments\".\"PaymentReviewCases\" SET \"Status\"='Approved', \"ApprovedByUserId\"=@checker, \"TargetUserId\"=@other WHERE \"Id\"=@id;",
+            "55000", ("id", caseId), ("checker", checkerId), ("other", Guid.NewGuid()));
     }
 
     private async Task<NpgsqlConnection> OpenAsync()

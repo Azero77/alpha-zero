@@ -350,6 +350,241 @@ public sealed class ShamCashEventNormalizerTests
         afterWindow.CheckoutSessionId.Should().Be(sessionLate);
     }
 
+    [Fact]
+    public async Task Invoice_and_transactions_callbacks_map_overpaid_received_duplicate_currency_mismatch_unmatched_and_outgoing()
+    {
+        var now = new DateTime(2026, 11, 30, 12, 45, 0, DateTimeKind.Utc);
+        var account = DefaultAccount();
+        var createdAt = now.AddMinutes(-15);
+        var expiresAt = createdAt.AddMinutes(30);
+
+        var sessionOverpaid = Guid.NewGuid();
+        var sessionReceivedOpen = Guid.NewGuid();
+        var sessionCompleted = Guid.NewGuid();
+        var sessionMismatch = Guid.NewGuid();
+        var sessionDupNoteTx = Guid.NewGuid();
+        var dupNote = ShamCashPaymentNoteGenerator.Generate(NoteHmacSecret, sessionDupNoteTx);
+
+        var lookup = new StubSessionLookup([account], [
+            new ShamCashSessionCandidate(sessionOverpaid, account.ProviderAccountId, "inv_overpaid", "Pending",
+                createdAt, 50000m, "SYP", "SYP", PresentmentMode.Exact, null),
+            new ShamCashSessionCandidate(sessionReceivedOpen, account.ProviderAccountId, "inv_received_open", "Pending",
+                createdAt, 50000m, "SYP", "SYP", PresentmentMode.Exact, null),
+            new ShamCashSessionCandidate(sessionCompleted, account.ProviderAccountId, "inv_completed", "Completed",
+                createdAt, 50000m, "SYP", "SYP", PresentmentMode.Exact, "2001"),
+            new ShamCashSessionCandidate(sessionMismatch, account.ProviderAccountId, "inv_mismatch", "Pending",
+                createdAt, 50000m, "SYP", "SYP", PresentmentMode.Exact, null),
+            new ShamCashSessionCandidate(sessionDupNoteTx, account.ProviderAccountId, "inv_dup_note", "Expired",
+                createdAt, 50000m, "SYP", "SYP", PresentmentMode.Exact, null)
+        ]);
+
+        var normalizer = CreateNormalizer(now, lookup, (req, _) =>
+        {
+            req.RequestUri!.AbsolutePath.Should().EndWith("/invoices/inv_dup_note");
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, JsonSerializer.Serialize(new
+            {
+                status = "success",
+                code = "SUCCESS",
+                message = "ok",
+                data = new
+                {
+                    invoice_id = "inv_dup_note",
+                    status = "completed",
+                    active = false,
+                    created_at = new DateTimeOffset(createdAt, TimeSpan.Zero),
+                    expires_at = new DateTimeOffset(expiresAt, TimeSpan.Zero),
+                    amount = "50000",
+                    currency = "SYP",
+                    payment_result = "exact",
+                    account_id = "acc_1",
+                    order_id = sessionDupNoteTx.ToString("D"),
+                    payment = new
+                    {
+                        transaction_id = "3001",
+                        amount = "50000",
+                        currency = "SYP",
+                        occurred_at = new DateTimeOffset(createdAt.AddMinutes(5), TimeSpan.Zero)
+                    }
+                }
+            })));
+        });
+
+        var invoicePayload = JsonSerializer.Serialize(new[]
+        {
+            new
+            {
+                account_id = "acc_1",
+                invoices = new object[]
+                {
+                    new
+                    {
+                        invoice_id = "inv_overpaid",
+                        status = "completed",
+                        active = false,
+                        created_at = new DateTimeOffset(createdAt, TimeSpan.Zero),
+                        expires_at = new DateTimeOffset(expiresAt, TimeSpan.Zero),
+                        amount = "50000",
+                        currency = "SYP",
+                        payment_result = "overpaid",
+                        order_id = sessionOverpaid.ToString("D"),
+                        payment = new
+                        {
+                            transaction_id = "2002",
+                            amount = "65000",
+                            currency = "SYP",
+                            occurred_at = new DateTimeOffset(createdAt.AddMinutes(5), TimeSpan.Zero)
+                        }
+                    },
+                    new
+                    {
+                        invoice_id = "inv_received_open",
+                        status = "pending",
+                        active = true,
+                        created_at = new DateTimeOffset(createdAt, TimeSpan.Zero),
+                        expires_at = new DateTimeOffset(expiresAt, TimeSpan.Zero),
+                        amount = "50000",
+                        currency = "SYP",
+                        payment_result = "received",
+                        order_id = sessionReceivedOpen.ToString("D"),
+                        payment = new
+                        {
+                            transaction_id = "2003",
+                            amount = "50000",
+                            currency = "SYP",
+                            occurred_at = new DateTimeOffset(createdAt.AddMinutes(6), TimeSpan.Zero)
+                        }
+                    },
+                    new
+                    {
+                        invoice_id = "inv_completed",
+                        status = "completed",
+                        active = false,
+                        created_at = new DateTimeOffset(createdAt, TimeSpan.Zero),
+                        expires_at = new DateTimeOffset(expiresAt, TimeSpan.Zero),
+                        amount = "50000",
+                        currency = "SYP",
+                        payment_result = "exact",
+                        order_id = sessionCompleted.ToString("D"),
+                        payment = new
+                        {
+                            transaction_id = "2004",
+                            amount = "50000",
+                            currency = "SYP",
+                            occurred_at = new DateTimeOffset(createdAt.AddMinutes(7), TimeSpan.Zero)
+                        }
+                    },
+                    new
+                    {
+                        invoice_id = "inv_mismatch",
+                        status = "completed",
+                        active = false,
+                        created_at = new DateTimeOffset(createdAt, TimeSpan.Zero),
+                        expires_at = new DateTimeOffset(expiresAt, TimeSpan.Zero),
+                        amount = "50000",
+                        currency = "SYP",
+                        payment_result = "exact",
+                        order_id = sessionMismatch.ToString("D"),
+                        payment = new
+                        {
+                            transaction_id = "2005",
+                            amount = "50000",
+                            currency = "USD",
+                            occurred_at = new DateTimeOffset(createdAt.AddMinutes(8), TimeSpan.Zero)
+                        }
+                    }
+                }
+            }
+        });
+
+        var invStored = new StoredProviderWebhook(
+            Guid.NewGuid(), "sham-cash", account.ProviderAccountId, "evt-inv-more", "invoice",
+            null, ProviderEnvironment.Test, false, 1, now, null, null, invoicePayload);
+
+        var invActions = await normalizer.NormalizeAsync(invStored, CancellationToken.None);
+        invActions.IsError.Should().BeFalse();
+        invActions.Value.Should().HaveCount(4);
+
+        var overpaid = invActions.Value[0].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        overpaid.Reason.Should().Be("Overpayment");
+        overpaid.Amount.Should().Be(65000m);
+        overpaid.ExpireLinkedSession.Should().BeTrue();
+
+        var receivedOpen = invActions.Value[1].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        receivedOpen.Reason.Should().Be("ReceivedPayment");
+        receivedOpen.ExpireLinkedSession.Should().BeFalse("ShamCash invoice is still active=true");
+
+        var duplicateNote = invActions.Value[2].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        duplicateNote.Reason.Should().Be("DuplicateSessionReceipt");
+        duplicateNote.ExpireLinkedSession.Should().BeFalse();
+
+        var mismatch = invActions.Value[3].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        mismatch.Reason.Should().Be("CurrencyMismatch");
+        mismatch.ExpireLinkedSession.Should().BeTrue();
+
+        var txPayload = JsonSerializer.Serialize(new[]
+        {
+            new
+            {
+                account_id = "acc_1",
+                transactions = new object[]
+                {
+                    new
+                    {
+                        transaction_id = "3002",
+                        direction = "incoming",
+                        amount = "50000",
+                        currency = "SYP",
+                        payment_note = dupNote,
+                        peer_address = "p1",
+                        occurred_at = new DateTimeOffset(createdAt.AddMinutes(9), TimeSpan.Zero)
+                    },
+                    new
+                    {
+                        transaction_id = "3003",
+                        direction = "incoming",
+                        amount = "15000",
+                        currency = "SYP",
+                        payment_note = (string?)null,
+                        peer_address = "p2",
+                        occurred_at = new DateTimeOffset(createdAt.AddMinutes(10), TimeSpan.Zero)
+                    },
+                    new
+                    {
+                        transaction_id = "3004",
+                        direction = "outgoing",
+                        amount = "20000",
+                        currency = "SYP",
+                        payment_note = (string?)null,
+                        peer_address = "p3",
+                        occurred_at = new DateTimeOffset(createdAt.AddMinutes(11), TimeSpan.Zero)
+                    }
+                }
+            }
+        });
+
+        var txStored = new StoredProviderWebhook(
+            Guid.NewGuid(), "sham-cash", account.ProviderAccountId, "evt-tx-more", "transactions",
+            null, ProviderEnvironment.Test, false, 1, now, null, null, txPayload);
+
+        var txActions = await normalizer.NormalizeAsync(txStored, CancellationToken.None);
+        txActions.IsError.Should().BeFalse();
+        txActions.Value.Should().HaveCount(3);
+
+        var dupTx = txActions.Value[0].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        dupTx.Reason.Should().Be("DuplicateSessionReceipt");
+        dupTx.ExternalTransactionId.Should().Be("3002");
+
+        var unmatchedTx = txActions.Value[1].Should().BeOfType<NormalizedWebhookAction.UnappliedReceipt>().Subject;
+        unmatchedTx.Reason.Should().Be("UnmatchedTransfer");
+        unmatchedTx.TransactionType.Should().Be(ProviderTransactionType.Transfer);
+        unmatchedTx.CheckoutSessionId.Should().BeNull();
+
+        var outgoingTx = txActions.Value[2].Should().BeOfType<NormalizedWebhookAction.OutgoingTransfer>().Subject;
+        outgoingTx.ExternalTransactionId.Should().Be("3004");
+        outgoingTx.Amount.Should().Be(20000m);
+        outgoingTx.Currency.Should().Be("SYP");
+    }
+
     private static ShamCashAccountSnapshot DefaultAccount() =>
         new(
             Guid.Parse("11111111-1111-1111-1111-111111111111"),

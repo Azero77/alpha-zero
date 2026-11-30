@@ -540,6 +540,18 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                     b.Property<Guid?>("SourceAccountId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("TargetPriceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("TargetProductId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("TargetProviderCurrencyRouteId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("TargetUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Status")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -572,6 +584,15 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                     b.HasIndex(new[] { "PurchaseId" }, "IX_PaymentReviewCases_PurchaseId");
 
                     b.HasIndex(new[] { "SourceAccountId" }, "IX_PaymentReviewCases_SourceAccountId");
+
+                    b.HasIndex(new[] { "TargetPriceId" }, "IX_PaymentReviewCases_TargetPriceId")
+                        .HasFilter("(\"TargetPriceId\" IS NOT NULL)");
+
+                    b.HasIndex(new[] { "TargetProductId" }, "IX_PaymentReviewCases_TargetProductId")
+                        .HasFilter("(\"TargetProductId\" IS NOT NULL)");
+
+                    b.HasIndex(new[] { "TargetProviderCurrencyRouteId" }, "IX_PaymentReviewCases_TargetProviderCurrencyRouteId")
+                        .HasFilter("(\"TargetProviderCurrencyRouteId\" IS NOT NULL)");
 
                     b.HasIndex(new[] { "PayableAccountId" }, "UQ_PaymentReviewCases_InFlightSettlement")
                         .IsUnique()
@@ -1942,6 +1963,24 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                         .HasForeignKey("SourceAccountId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .HasConstraintName("PaymentReviewCases_SourceAccountId_fkey");
+
+                    b.HasOne("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.PriceDataModel", "TargetPrice")
+                        .WithMany()
+                        .HasForeignKey("TargetPriceId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("PaymentReviewCases_TargetPriceId_fkey");
+
+                    b.HasOne("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.ProductDataModel", "TargetProduct")
+                        .WithMany()
+                        .HasForeignKey("TargetProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("PaymentReviewCases_TargetProductId_fkey");
+
+                    b.HasOne("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.ProviderCurrencyRouteDataModel", "TargetProviderCurrencyRoute")
+                        .WithMany()
+                        .HasForeignKey("TargetProviderCurrencyRouteId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("PaymentReviewCases_TargetProviderCurrencyRouteId_fkey");
 
                     b.Navigation("CheckoutSession");
 

@@ -95,6 +95,25 @@ public sealed class CheckoutSession : AggregateRoot
         AddDomainEvent(new CheckoutSessionCompletedDomainEvent(Id, TenantId, occurredAt));
         return Result.Success;
     }
+
+    public ErrorOr<Success> CompleteFromAppliedReceipt(Guid providerAccountId, Guid expectedProviderAccountId,
+        Money appliedAmount, Money lockedPrice, DateTime occurredAt)
+    {
+        if (providerAccountId != expectedProviderAccountId)
+            return Error.Conflict("CheckoutSession.ProviderAccount", "Movement belongs to a different Provider Account.");
+        if (appliedAmount != lockedPrice)
+            return Error.Conflict("CheckoutSession.AmountMismatch", "Applied amount must exactly match the locked Price.");
+        if (Status == CheckoutSessionStatus.Completed)
+            return Error.Conflict("CheckoutSession.AlreadyCompleted", "Checkout Session is already completed.");
+        if (Status is not (CheckoutSessionStatus.Pending or CheckoutSessionStatus.Expired))
+            return Error.Conflict("CheckoutSession.InvalidStatus", "Checkout Session cannot complete from its current status.");
+
+        ExpectedPreviousStatus = Status;
+        Status = CheckoutSessionStatus.Completed;
+        CompletedAt = occurredAt;
+        AddDomainEvent(new CheckoutSessionCompletedDomainEvent(Id, TenantId, occurredAt));
+        return Result.Success;
+    }
 }
 
 public sealed record CheckoutSessionCreatedDomainEvent(Guid SessionId, Guid TenantId, Guid UserId,
