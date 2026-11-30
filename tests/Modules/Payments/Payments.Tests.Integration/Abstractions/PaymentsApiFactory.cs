@@ -105,7 +105,6 @@ public class PaymentsApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
                 DocumentProcessingFailedQueue = new Aspire.Shared.SQSQueueSettings { QueueUrl = "https://sqs.mock/mock-queue-doc-failed" }
             });
 
-            services.AddScoped<MassTransit.IPublishEndpoint>(sp => sp.GetRequiredService<MassTransit.IBus>());
             services.AddSingleton(new AlphaZero.Shared.Infrastructure.Messaging.MassTransitHostSettings
             {
                 BaseAddress = _busBaseAddress
@@ -113,6 +112,7 @@ public class PaymentsApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
 
             if (RegisterFakeShamCashCheckout)
             {
+                services.RemoveAll<ICheckoutProvider>();
                 services.AddScoped<ICheckoutProvider>(sp =>
                 {
                     ShamCashCheckoutProvider.SecretResolver = sp.GetRequiredService<IPaymentSecretResolver>();

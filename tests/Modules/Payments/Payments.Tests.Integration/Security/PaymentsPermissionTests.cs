@@ -126,6 +126,9 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
             ("POST /payments/provider-accounts/{id}/routes/{routeId}/disable", await _client.PostAsJsonAsync(
                     $"/payments/provider-accounts/{randomId}/routes/{Guid.NewGuid()}/disable", new { }),
                 "payments:ManageProviders", "app", "app"),
+            ("POST /payments/webhooks/{eventId}/redrive", await _client.PostAsJsonAsync(
+                    $"/payments/webhooks/{randomId}/redrive", new { }),
+                "payments:RunReconciliation", "app", "app"),
         };
 
         foreach (var (route, response, _, _, _) in responses)
@@ -161,6 +164,7 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
             new { integrationCurrency = "SYP", settlementCurrency = "SYP", presentmentMode = "Exact", enabled = true });
         var disableRoute = await _client.PostAsJsonAsync(
             $"/payments/provider-accounts/{missingId}/routes/{Guid.NewGuid()}/disable", new { });
+        var redrive = await _client.PostAsJsonAsync($"/payments/webhooks/{missingId}/redrive", new { });
 
         products.StatusCode.Should().Be(HttpStatusCode.OK);
         createPrice.StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -170,6 +174,7 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         patchStatus.StatusCode.Should().Be(HttpStatusCode.NotFound);
         addRoute.StatusCode.Should().Be(HttpStatusCode.NotFound);
         disableRoute.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        redrive.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     [Fact]

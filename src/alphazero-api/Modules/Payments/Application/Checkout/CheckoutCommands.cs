@@ -130,7 +130,12 @@ public sealed class CreateCheckoutSessionHandler(ISender sender, IProviderCapabi
 
         var external = await checkoutProvider.Value.CreateHostedCheckoutAsync(
             ToHostedRequest(intent.Value), cancellationToken);
-        if (external.IsError) return external.Errors; // Ambiguous outcomes retain the committed Pending intent.
+        if (external.IsError)
+        {
+            if (intent.Value.Session.ExternalCheckoutId is null && IsDefinitiveContractRejection(external.Errors))
+                await sender.Send(new ExpireCheckoutSession(intent.Value.Session.Id), cancellationToken);
+            return external.Errors; // Ambiguous outcomes retain the committed Pending intent.
+        }
 
         var activeIntent = intent.Value;
         var activeHosted = external.Value;
@@ -161,6 +166,9 @@ public sealed class CreateCheckoutSessionHandler(ISender sender, IProviderCapabi
 
         return new CreateCheckoutSessionResult(stamped.Value, activeHosted);
     }
+
+    private static bool IsDefinitiveContractRejection(IReadOnlyList<Error> errors) =>
+        errors.Any(error => error.Code.StartsWith("Checkout.ProviderContract.", StringComparison.Ordinal));
 
     private static HostedCheckoutRequest ToHostedRequest(CheckoutIntent intent) => new(
         intent.ProviderAccountId,

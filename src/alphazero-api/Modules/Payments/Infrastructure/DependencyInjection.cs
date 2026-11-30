@@ -11,6 +11,7 @@ using AlphaZero.Modules.Payments.Infrastructure.CrossModule;
 using AlphaZero.Modules.Payments.Infrastructure.Ledger;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence;
 using AlphaZero.Modules.Payments.Infrastructure.Providers;
+using AlphaZero.Modules.Payments.Infrastructure.Providers.ShamCash;
 using AlphaZero.Modules.Payments.Infrastructure.Webhooks;
 using AlphaZero.Shared.Application;
 using AlphaZero.Shared.Domain;
@@ -41,6 +42,16 @@ public static class DependencyInjection
         services.AddHostedService<WebhookSweeperWorker>();
         services.TryAddSingleton<IClock, Clock>();
         services.TryAddSingleton<IPaymentSecretResolver, PaymentSecretResolver>();
+
+        var shamCashOptions = new ShamCashOptions();
+        configuration.GetSection(ShamCashOptions.SectionName).Bind(shamCashOptions);
+        services.TryAddSingleton(shamCashOptions);
+        services.TryAddSingleton<ShamCashRateLimitCoordinator>();
+        services.AddShamCashResilientHttpClient(shamCashOptions);
+        services.TryAddScoped<ShamCashApiClient>();
+        services.TryAddScoped<IShamCashSessionLookup, ShamCashSessionLookup>();
+        services.AddScoped<ICheckoutProvider, ShamCashCheckoutProvider>();
+        services.AddScoped<IProviderEventNormalizer, ShamCashEventNormalizer>();
 
         return services;
     }
