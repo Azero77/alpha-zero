@@ -6,6 +6,9 @@ using AlphaZero.Shared.Application;
 using AlphaZero.Shared.Presentation;
 using Autofac;
 using MassTransit;
+using MassTransit.DependencyInjection;
+using MassTransit.EntityFrameworkCoreIntegration;
+using MassTransit.Middleware.Outbox;
 using Microsoft.Extensions.DependencyInjection;
 using AlphaZero.Shared.Infrastructure;
 
@@ -43,6 +46,9 @@ public class PaymentsModule : AppModule, AlphaZero.Modules.Payments.Application.
     {
         ThrowIfConfigurationMissing(nameof(RegisterPrivate));
         moduleServices.AddPaymentsPrivateInfrastructure(Configuration!);
+        moduleServices.AddScoped<IScopedBusContextProvider<IBus>, EntityFrameworkScopedBusContextProvider<IBus, AppDbContext>>();
+        moduleServices.AddScoped<IPublishEndpoint>(sp =>
+            sp.GetRequiredService<IScopedBusContextProvider<IBus>>().Context.PublishEndpoint);
     }
 
     public override void ConfigureModuleBus(IBusRegistrationConfigurator configuration)
