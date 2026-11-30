@@ -1,6 +1,8 @@
 using System.Text.Json;
+using AlphaZero.Modules.Payments.Application.Aftercare;
 using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Ledger;
+using AlphaZero.Modules.Payments.Domain.Aftercare;
 using AlphaZero.Modules.Payments.Domain.Catalog;
 using AlphaZero.Modules.Payments.Domain.Checkout;
 using AlphaZero.Modules.Payments.Domain.Finance;
@@ -348,6 +350,7 @@ public sealed record DecidePaymentReview(
 
 public sealed class DecidePaymentReviewHandler(
     IFinanceReviewStore store,
+    IAftercareStore aftercareStore,
     IClock clock) : IRequestHandler<DecidePaymentReview, ErrorOr<PaymentReviewCase>>
 {
     public async Task<ErrorOr<PaymentReviewCase>> Handle(
@@ -363,6 +366,8 @@ public sealed class DecidePaymentReviewHandler(
             ? reviewCase.Approve(request.DecidedByUserId, now)
             : reviewCase.Reject(request.DecidedByUserId, request.Notes, now);
         if (decision.IsError) return decision.Errors;
+
+        Guid? createdRefundId = null;
 
         if (request.Approve && reviewCase.Type is PaymentReviewCaseType.ApplyUnappliedFunds or PaymentReviewCaseType.UnappliedReturn)
         {
@@ -391,8 +396,78 @@ public sealed class DecidePaymentReviewHandler(
                 return Error.Conflict("PaymentReview.InsufficientUnappliedBalance",
                     $"Approved amount ({reviewCase.Amount.Amount}) exceeds remaining unapplied balance ({available}).");
         }
+        else if (request.Approve && reviewCase.Type == PaymentReviewCaseType.ProviderReversal)
+        {
+            if (reviewCase.PurchaseId is null || reviewCase.TenantId is null
+                || !Refund.TryParseReasonCode(reviewCase.ReasonCode, out var reasonCode)
+                || reviewCase.RevokeAccess is not { } revokeAccess)
+            {
+                return Error.Conflict("PaymentReview.InvalidProviderReversal",
+                    "ProviderReversal review case is missing required Purchase, ReasonCode, or RevokeAccess intent.");
+            }
 
-        await store.UpdateReviewCaseAsync(reviewCase, cancellationToken);
+            var purchase = await aftercareStore.LockPurchaseAsync(reviewCase.PurchaseId.Value, cancellationToken);
+            if (purchase is null)
+                return Error.NotFound("Purchase.NotFound", "Target Purchase was not found.");
+
+            if (purchase.TenantId != reviewCase.TenantId.Value)
+                return Error.Forbidden("PaymentReview.TenantMismatch", "Purchase does not belong to this tenant.");
+
+            if (purchase.ProviderAccountId != reviewCase.ProviderAccountId
+                || purchase.SettlementAmount.Currency != reviewCase.Amount.Currency)
+            {
+                return Error.Conflict("PaymentReview.PurchaseMismatch",
+                    "ProviderReversal must match the Purchase Provider Account and settlement currency.");
+            }
+
+            var refundability = await aftercareStore.GetRefundabilitySnapshotAsync(
+                purchase.Id, excludeRefundId: null, cancellationToken);
+
+            var pendingAndSucceeded = Money.Create(
+                refundability.PendingAndSucceededRefunds, purchase.SettlementAmount.Currency, allowZero: true);
+            if (pendingAndSucceeded.IsError) return pendingAndSucceeded.Errors;
+
+            var disputeExposure = Money.Create(
+                refundability.WithdrawnUnreinstatedDisputeExposure, purchase.SettlementAmount.Currency, allowZero: true);
+            if (disputeExposure.IsError) return disputeExposure.Errors;
+
+            var q41Decision = RefundabilityPolicy.Evaluate(
+                purchase.SettlementAmount,
+                pendingAndSucceeded.Value,
+                disputeExposure.Value,
+                reviewCase.Amount);
+            if (q41Decision.IsError) return q41Decision.Errors;
+
+            if (await aftercareStore.GetRefundByReviewCaseAsync(reviewCase.Id, cancellationToken) is not null)
+            {
+                return Error.Conflict("PaymentReview.RefundAlreadyReserved",
+                    "A Refund reservation already exists for this ProviderReversal case.");
+            }
+
+            // Flush Approved case before inserting Pending Refund (TR_Refunds_InitialState requires Approved/Resolved).
+            await store.UpdateReviewCaseAsync(reviewCase, cancellationToken);
+            await store.FlushPendingRowsAsync(cancellationToken);
+
+            var refundResult = Refund.CreateFromProviderSupport(
+                Guid.CreateVersion7(),
+                purchase.Id,
+                purchase.TenantId,
+                purchase.ProviderAccountId,
+                reviewCase.Id,
+                reviewCase.Amount,
+                reasonCode,
+                revokeAccess,
+                reviewCase.ProviderSupportReference ?? reviewCase.EvidenceReference,
+                now);
+            if (refundResult.IsError) return refundResult.Errors;
+
+            await aftercareStore.AddRefundAsync(refundResult.Value, cancellationToken);
+            createdRefundId = refundResult.Value.Id;
+        }
+
+        if (createdRefundId is null)
+            await store.UpdateReviewCaseAsync(reviewCase, cancellationToken);
+
         await store.AddAuditAsync(
             reviewCase.TenantId,
             reviewCase.Id,
@@ -401,7 +476,8 @@ public sealed class DecidePaymentReviewHandler(
             {
                 decidedByUserId = request.DecidedByUserId,
                 status = reviewCase.Status.ToString(),
-                notes = reviewCase.Resolution
+                notes = reviewCase.Resolution,
+                refundId = createdRefundId
             }),
             now,
             cancellationToken);
