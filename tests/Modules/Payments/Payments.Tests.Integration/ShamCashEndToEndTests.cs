@@ -27,7 +27,7 @@ using Response = WireMock.ResponseBuilders.Response;
 namespace Payments.Tests.Integration;
 
 [Collection("PaymentsApi")]
-public sealed class RealShamCashPaymentsApiFactory : PaymentsApiFactory
+public class RealShamCashPaymentsApiFactory : PaymentsApiFactory
 {
     public const string NoteHmacSecretName = "shamcash/test/note-hmac";
     public const string NoteHmacSecretValue = "test-note-hmac-secret-value-0123456789";

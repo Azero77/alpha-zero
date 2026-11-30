@@ -19,7 +19,12 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
                 account.ExternalAccountId,
                 account.Environment,
                 account.CredentialSecretName,
-                account.WebhookSecretName
+                account.WebhookSecretName,
+                account.Status,
+                EnabledCurrencies = account.ProviderCurrencyRoutes
+                    .Where(r => r.IsEnabled)
+                    .Select(r => r.SettlementCurrency)
+                    .ToList()
             })
             .ToListAsync(cancellationToken);
 
@@ -28,7 +33,9 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
             row.ExternalAccountId,
             Enum.Parse<ProviderEnvironment>(row.Environment),
             row.CredentialSecretName,
-            row.WebhookSecretName)).ToArray();
+            row.WebhookSecretName,
+            Enum.Parse<ProviderAccountStatus>(row.Status),
+            row.EnabledCurrencies)).ToArray();
     }
 
     public async Task<ShamCashSessionCandidate?> FindSessionByOrderOrExternalIdAsync(
@@ -77,6 +84,26 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
                         && s.CreatedAt >= start
                         && s.CreatedAt <= end)
             .OrderByDescending(s => s.CreatedAt)
+            .Select(SessionProjection)
+            .ToListAsync(cancellationToken);
+
+        return rows.Select(ToCandidate).ToArray();
+    }
+
+    public async Task<IReadOnlyList<ShamCashSessionCandidate>> FindStalePendingSessionsAsync(
+        Guid providerAccountId,
+        DateTime createdBeforeUtc,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var cutoff = EnsureUtc(createdBeforeUtc);
+        var rows = await context.CheckoutSessions.AsNoTracking()
+            .Where(s => s.ProviderCurrencyRoute.ProviderAccountId == providerAccountId
+                        && s.Status == "Pending"
+                        && s.ExternalCheckoutId != null
+                        && s.CreatedAt <= cutoff)
+            .OrderBy(s => s.CreatedAt)
+            .Take(Math.Clamp(limit, 1, 100))
             .Select(SessionProjection)
             .ToListAsync(cancellationToken);
 

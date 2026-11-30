@@ -1,4 +1,5 @@
 using AlphaZero.Modules.Payments.Application.Providers;
+using AlphaZero.Modules.Payments.Application.Reconciliation;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Settings;
 using AlphaZero.Shared.Application;
@@ -82,7 +83,10 @@ public sealed class ConfigureProviderAccountHandler(IPaymentConfigurationReposit
 public sealed record SetProviderAccountStatus(Guid ProviderAccountId, ProviderAccountStatus Status)
     : ICommand<ProviderConfiguration>, ITransactionalCommand;
 
-public sealed class SetProviderAccountStatusHandler(IPaymentConfigurationRepository repository, IClock clock)
+public sealed class SetProviderAccountStatusHandler(
+    IPaymentConfigurationRepository repository,
+    IReconciliationStore reconciliationStore,
+    IClock clock)
     : IRequestHandler<SetProviderAccountStatus, ErrorOr<ProviderConfiguration>>
 {
     public async Task<ErrorOr<ProviderConfiguration>> Handle(SetProviderAccountStatus request,
@@ -90,7 +94,13 @@ public sealed class SetProviderAccountStatusHandler(IPaymentConfigurationReposit
     {
         var configuration = await repository.GetProviderConfigurationAsync(request.ProviderAccountId, cancellationToken);
         if (configuration is null) return Error.NotFound("ProviderAccount.NotFound", "Provider Account was not found.");
-        var result = configuration.SetAccountStatus(request.Status, clock.Now);
+
+        var hasUnresolvedCritical = request.Status == ProviderAccountStatus.Active
+            && configuration.Status != ProviderAccountStatus.Active
+            && await reconciliationStore.HasUnresolvedCriticalHealthOrDriftFindingsAsync(
+                configuration.Id, cancellationToken);
+
+        var result = configuration.SetAccountStatus(request.Status, clock.Now, hasUnresolvedCritical);
         if (result.IsError) return result.Errors;
         await repository.UpdateProviderConfigurationAsync(configuration, cancellationToken);
         return configuration;

@@ -702,5 +702,19 @@ public sealed class ShamCashEventNormalizerTests
                     s.ProviderAccountId == providerAccountId
                     && s.CreatedAtUtc >= windowStartUtc
                     && s.CreatedAtUtc <= windowEndUtc).ToArray());
+
+        public Task<IReadOnlyList<ShamCashSessionCandidate>> FindStalePendingSessionsAsync(
+            Guid providerAccountId,
+            DateTime createdBeforeUtc,
+            int limit,
+            CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<ShamCashSessionCandidate>>(
+                _sessions.Where(s =>
+                    s.ProviderAccountId == providerAccountId
+                    && s.Status == "Pending"
+                    && s.ExternalCheckoutId != null
+                    && s.CreatedAtUtc <= createdBeforeUtc)
+                .Take(limit)
+                .ToArray());
     }
 }

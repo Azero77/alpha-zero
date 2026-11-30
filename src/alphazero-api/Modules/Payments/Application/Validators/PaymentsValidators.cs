@@ -1,6 +1,7 @@
 using AlphaZero.Modules.Payments.Application.Catalog;
 using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Finance;
+using AlphaZero.Modules.Payments.Application.Reconciliation;
 using AlphaZero.Modules.Payments.Application.Settings;
 using FluentValidation;
 
@@ -147,5 +148,40 @@ public sealed class ReturnUnappliedFundsValidator : AbstractValidator<ReturnUnap
         RuleFor(x => x.EvidenceReference).NotEmpty().MaximumLength(512);
         RuleFor(x => x.ActorUserId).NotEmpty();
         RuleFor(x => x.Resolution).MaximumLength(1024).When(x => x.Resolution is not null);
+    }
+}
+
+public sealed class RunProviderReconciliationValidator : AbstractValidator<RunProviderReconciliation>
+{
+    public RunProviderReconciliationValidator()
+    {
+        RuleFor(x => x.TriggeredBy).NotEmpty().MaximumLength(64);
+    }
+}
+
+public sealed class ResolveReconciliationFindingValidator : AbstractValidator<ResolveReconciliationFinding>
+{
+    public ResolveReconciliationFindingValidator()
+    {
+        RuleFor(x => x.FindingId).NotEmpty();
+        RuleFor(x => x.ResolvedByUserId).NotEmpty();
+    }
+}
+
+public sealed class ListReconciliationRunsValidator : AbstractValidator<ListReconciliationRuns>
+{
+    public ListReconciliationRunsValidator()
+    {
+        RuleFor(x => x.Page).GreaterThanOrEqualTo(1);
+        RuleFor(x => x.PageSize).InclusiveBetween(1, 100);
+    }
+}
+
+public sealed class ListReconciliationFindingsValidator : AbstractValidator<ListReconciliationFindings>
+{
+    public ListReconciliationFindingsValidator()
+    {
+        RuleFor(x => x.Page).GreaterThanOrEqualTo(1);
+        RuleFor(x => x.PageSize).InclusiveBetween(1, 100);
     }
 }

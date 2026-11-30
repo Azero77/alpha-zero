@@ -7,7 +7,9 @@ public sealed record ShamCashAccountSnapshot(
     string ExternalAccountId,
     ProviderEnvironment Environment,
     string CredentialSecretName,
-    string WebhookSecretName);
+    string WebhookSecretName,
+    ProviderAccountStatus Status = ProviderAccountStatus.Active,
+    IReadOnlyList<string>? EnabledCurrencies = null);
 
 public sealed record ShamCashSessionCandidate(
     Guid SessionId,
@@ -39,5 +41,11 @@ public interface IShamCashSessionLookup
         Guid providerAccountId,
         DateTime windowStartUtc,
         DateTime windowEndUtc,
+        CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<ShamCashSessionCandidate>> FindStalePendingSessionsAsync(
+        Guid providerAccountId,
+        DateTime createdBeforeUtc,
+        int limit,
         CancellationToken cancellationToken);
 }

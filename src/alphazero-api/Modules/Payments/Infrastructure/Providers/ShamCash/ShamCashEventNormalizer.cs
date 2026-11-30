@@ -201,7 +201,7 @@ public sealed class ShamCashEventNormalizer(
         return actions;
     }
 
-    private async Task<NormalizedWebhookAction> NormalizeSingleInvoiceAsync(
+    internal async Task<NormalizedWebhookAction> NormalizeSingleInvoiceAsync(
         ShamCashAccountSnapshot account,
         ShamCashInvoiceDto invoice,
         DateTime receivedAtUtc,
@@ -304,7 +304,7 @@ public sealed class ShamCashEventNormalizer(
         return actions;
     }
 
-    private async Task<ErrorOr<NormalizedWebhookAction>> NormalizeIncomingTransactionAsync(
+    internal async Task<ErrorOr<NormalizedWebhookAction>> NormalizeIncomingTransactionAsync(
         ShamCashAccountSnapshot account,
         ShamCashWebhookTransactionDto tx,
         DateTime receivedAtUtc,

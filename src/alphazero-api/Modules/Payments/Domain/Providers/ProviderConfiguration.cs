@@ -58,9 +58,21 @@ public sealed class ProviderConfiguration : AggregateRoot
         return account;
     }
 
-    public ErrorOr<Success> SetAccountStatus(ProviderAccountStatus status, DateTime now)
+    public ErrorOr<Success> SetAccountStatus(
+        ProviderAccountStatus status,
+        DateTime now,
+        bool hasUnresolvedCriticalHealthOrDriftFindings = false)
     {
         if (Status == status) return Result.Success;
+        if (Status != ProviderAccountStatus.Active
+            && status == ProviderAccountStatus.Active
+            && hasUnresolvedCriticalHealthOrDriftFindings)
+        {
+            return Error.Conflict(
+                "ProviderAccount.UnresolvedCriticalFindings",
+                "Cannot activate Provider Account while unresolved Critical ProviderHealth or LedgerVsProvider findings remain.");
+        }
+
         ExpectedPreviousStatus = Status;
         Status = status;
         UpdatedAt = now;

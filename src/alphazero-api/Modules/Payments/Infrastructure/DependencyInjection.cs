@@ -5,6 +5,7 @@ using AlphaZero.Modules.Payments.Application.Ledger;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Purchases;
 using AlphaZero.Modules.Payments.Application.Queries;
+using AlphaZero.Modules.Payments.Application.Reconciliation;
 using AlphaZero.Modules.Payments.Application.Settings;
 using AlphaZero.Modules.Payments.Application.Webhooks;
 using AlphaZero.Modules.Payments.Infrastructure.Behaviors;
@@ -41,6 +42,8 @@ public static class DependencyInjection
         });
         services.AddHostedService<PaymentsStartupValidationHostedService>();
         services.AddHostedService<WebhookSweeperWorker>();
+        services.TryAddSingleton<ShamCashSyncWorker>();
+        services.AddHostedService(sp => sp.GetRequiredService<ShamCashSyncWorker>());
         services.TryAddSingleton<IClock, Clock>();
         services.TryAddSingleton<IPaymentSecretResolver, PaymentSecretResolver>();
 
@@ -52,7 +55,8 @@ public static class DependencyInjection
         services.TryAddScoped<ShamCashApiClient>();
         services.TryAddScoped<IShamCashSessionLookup, ShamCashSessionLookup>();
         services.AddScoped<ICheckoutProvider, ShamCashCheckoutProvider>();
-        services.AddScoped<IProviderEventNormalizer, ShamCashEventNormalizer>();
+        services.TryAddScoped<ShamCashEventNormalizer>();
+        services.AddScoped<IProviderEventNormalizer>(sp => sp.GetRequiredService<ShamCashEventNormalizer>());
 
         return services;
     }
@@ -72,6 +76,10 @@ public static class DependencyInjection
         services.AddScoped<ICourseAccessReader, BusCourseAccessReader>();
         services.AddScoped<IPaymentsReadStore, PaymentsReadStore>();
         services.AddScoped<IWebhookStore, WebhookStore>();
+        services.AddScoped<IReconciliationStore, ReconciliationStore>();
+        services.AddScoped<ShamCashReconciler>();
+        services.AddScoped<IProviderReconciler>(sp => sp.GetRequiredService<ShamCashReconciler>());
+        services.AddScoped<IProviderSyncRunner>(sp => sp.GetRequiredService<ShamCashReconciler>());
         services.AddScoped<IProviderCapabilityRegistry, ProviderCapabilityRegistry>();
 
         // Register MediatR handlers and validators from the Application assembly
