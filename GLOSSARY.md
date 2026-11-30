@@ -82,6 +82,14 @@ An Academy's accrued, not-yet-settled share of Purchases for one Provider Accoun
 A confirmed transfer reducing one Academy's payable for one Provider Account and currency. The source may be a Platform bank account or a provider wallet, depending on policy.
 _Avoid_: provider payout, withdrawal
 
+**Provider Payout**:
+A confirmed money movement from a Provider Account's clearing balance to a Platform bank account; it relocates Platform-held funds rather than settling an Academy payable.
+_Avoid_: Settlement, withdrawal
+
+**Provider Asset**:
+The Ledger account tracking Platform-owned funds held inside one Provider Account and currency (such as a Stripe clearing balance or ShamCash Wallet).
+_Avoid_: Academy payable, Platform bank account
+
 **Commission Share**:
 The Platform's percentage of each Purchase, configurable per Academy; the remainder is the Academy's share. Processing fees are borne by the Platform's share.
 
