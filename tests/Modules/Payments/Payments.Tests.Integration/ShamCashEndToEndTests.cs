@@ -36,6 +36,7 @@ public class RealShamCashPaymentsApiFactory : PaymentsApiFactory
 
     public WireMockServer WireMock { get; } = WireMockServer.Start();
     public ConcurrentBag<PurchaseActivatedIntegrationEvent> PublishedActivations { get; } = [];
+    public ConcurrentBag<PurchaseAccessRevocationRequestedIntegrationEvent> PublishedRevocations { get; } = [];
     public ConcurrentBag<string> ConsumeEvents { get; } = [];
     private bool _observerAttached;
     public RotatableTestSecretResolver Secrets { get; } = new(new Dictionary<string, string>
@@ -78,7 +79,7 @@ public class RealShamCashPaymentsApiFactory : PaymentsApiFactory
 
         _observerAttached = true;
         var bus = Services.GetRequiredService<IBusControl>();
-        bus.ConnectConsumeObserver(new DiagnosticConsumeObserver(ConsumeEvents, PublishedActivations));
+        bus.ConnectConsumeObserver(new DiagnosticConsumeObserver(ConsumeEvents, PublishedActivations, PublishedRevocations));
     }
 
     public override async Task DisposeAsync()
@@ -90,13 +91,16 @@ public class RealShamCashPaymentsApiFactory : PaymentsApiFactory
 
     private sealed class DiagnosticConsumeObserver(
         ConcurrentBag<string> events,
-        ConcurrentBag<PurchaseActivatedIntegrationEvent> activations) : IConsumeObserver
+        ConcurrentBag<PurchaseActivatedIntegrationEvent> activations,
+        ConcurrentBag<PurchaseAccessRevocationRequestedIntegrationEvent> revocations) : IConsumeObserver
     {
         public Task PreConsume<T>(ConsumeContext<T> context) where T : class
         {
             events.Add($"PreConsume:{typeof(T).Name}");
             if (context.Message is PurchaseActivatedIntegrationEvent evt)
                 activations.Add(evt);
+            if (context.Message is PurchaseAccessRevocationRequestedIntegrationEvent rev)
+                revocations.Add(rev);
             return Task.CompletedTask;
         }
 

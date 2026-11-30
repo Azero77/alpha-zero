@@ -196,6 +196,15 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
                         evidenceReference = "ev-perm-return"
                     }),
                 "payments:ApproveReview", "app", "app"),
+            ("POST /payments/review-cases/{caseId}/resolve-reversal", await _client.PostAsJsonAsync(
+                    $"/payments/review-cases/{randomId}/resolve-reversal",
+                    new
+                    {
+                        externalTransactionId = "out-perm-rev-1",
+                        occurredAt = DateTime.UtcNow,
+                        evidenceReference = "ev-perm-rev"
+                    }),
+                "payments:ApproveReview", "app", "app"),
         };
 
         foreach (var (route, response, _, _, _) in responses)
@@ -239,6 +248,8 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         var resolveApply = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/resolve-apply", new { });
         var resolveReturn = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/resolve-return",
             new { externalTransactionId = "out-missing", occurredAt = DateTime.UtcNow, evidenceReference = "ev" });
+        var resolveReversal = await _client.PostAsJsonAsync($"/payments/review-cases/{missingId}/resolve-reversal",
+            new { externalTransactionId = "out-missing-rev", occurredAt = DateTime.UtcNow, evidenceReference = "ev" });
 
         products.StatusCode.Should().Be(HttpStatusCode.OK);
         createPrice.StatusCode.Should().Be(HttpStatusCode.NotFound);
@@ -255,6 +266,7 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         decideCase.StatusCode.Should().Be(HttpStatusCode.NotFound);
         resolveApply.StatusCode.Should().Be(HttpStatusCode.NotFound);
         resolveReturn.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        resolveReversal.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
     [Fact]
@@ -272,6 +284,9 @@ public sealed class PaymentsPermissionTests : IClassFixture<PaymentsSecurityApiF
         (await anonClient.GetAsync("/payments/purchases"))
             .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         (await anonClient.GetAsync($"/payments/purchases/{Guid.NewGuid()}"))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anonClient.PostAsJsonAsync($"/payments/purchases/{Guid.NewGuid()}/refund-requests",
+                new { reason = "Changed my mind" }))
             .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 }

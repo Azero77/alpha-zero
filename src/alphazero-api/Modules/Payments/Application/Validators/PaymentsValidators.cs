@@ -1,3 +1,4 @@
+using AlphaZero.Modules.Payments.Application.Aftercare;
 using AlphaZero.Modules.Payments.Application.Catalog;
 using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Finance;
@@ -183,5 +184,29 @@ public sealed class ListReconciliationFindingsValidator : AbstractValidator<List
     {
         RuleFor(x => x.Page).GreaterThanOrEqualTo(1);
         RuleFor(x => x.PageSize).InclusiveBetween(1, 100);
+    }
+}
+
+public sealed class RequestRefundValidator : AbstractValidator<RequestRefund>
+{
+    public RequestRefundValidator()
+    {
+        RuleFor(x => x.TenantId).NotEmpty();
+        RuleFor(x => x.UserId).NotEmpty();
+        RuleFor(x => x.PurchaseId).NotEmpty();
+        RuleFor(x => x.Reason).MaximumLength(512).When(x => x.Reason is not null);
+    }
+}
+
+public sealed class ReversePurchaseFromSupportValidator : AbstractValidator<ReversePurchaseFromSupport>
+{
+    public ReversePurchaseFromSupportValidator()
+    {
+        RuleFor(x => x.CaseId).NotEmpty();
+        RuleFor(x => x.ExternalTransactionId).NotEmpty().MaximumLength(255);
+        RuleFor(x => x.OccurredAt).NotEmpty();
+        RuleFor(x => x.EvidenceReference).NotEmpty().MaximumLength(512);
+        RuleFor(x => x.ActorUserId).NotEmpty();
+        RuleFor(x => x.Resolution).MaximumLength(1024).When(x => x.Resolution is not null);
     }
 }
