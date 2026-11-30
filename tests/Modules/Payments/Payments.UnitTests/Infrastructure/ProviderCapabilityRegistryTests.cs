@@ -72,10 +72,10 @@ public sealed class ProviderCapabilityRegistryTests
         public string ProviderName => providerName;
 
         public Task<ErrorOr<VerifiedProviderWebhook>> VerifyAsync(IReadOnlyDictionary<string, string> headers,
-            ReadOnlyMemory<byte> rawBody, CancellationToken cancellationToken) =>
+            ReadOnlyMemory<byte> rawBody, string? callbackEventType, CancellationToken cancellationToken) =>
             throw new NotImplementedException();
 
-        public Task<ErrorOr<NormalizedCapture?>> NormalizeCaptureAsync(StoredProviderWebhook webhook,
+        public Task<ErrorOr<IReadOnlyList<NormalizedWebhookAction>>> NormalizeAsync(StoredProviderWebhook webhook,
             CancellationToken cancellationToken) =>
             throw new NotImplementedException();
     }

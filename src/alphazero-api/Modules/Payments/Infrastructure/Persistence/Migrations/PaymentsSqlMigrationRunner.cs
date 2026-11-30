@@ -11,7 +11,9 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations;
 public static class PaymentsSqlMigrationRunner
 {
     public const string InitialMigrationId = "20261120000000_InitialPayments";
-    private const string ResourceSuffix = ".20261120000000_InitialPayments.sql";
+    public const string Slice3MigrationId = "20261130000000_Slice3ShamCashRefinements";
+    private const string InitialResourceSuffix = ".20261120000000_InitialPayments.sql";
+    private const string Slice3ResourceSuffix = ".20261130000000_Slice3ShamCashRefinements.sql";
 
     public static async Task ApplyConfiguredAsync(
         IConfiguration configuration,
@@ -51,25 +53,18 @@ public static class PaymentsSqlMigrationRunner
         var historyExists = await TableExistsAsync(connection, transaction, cancellationToken);
         if (historyExists)
         {
-            await using var roleCommand = new NpgsqlCommand(
-                "SELECT pg_catalog.pg_has_role(current_user, 'payments_migration', 'MEMBER');",
-                connection,
-                transaction);
-            if ((bool)(await roleCommand.ExecuteScalarAsync(cancellationToken) ?? false))
-            {
-                await using var setRoleCommand = new NpgsqlCommand("SET LOCAL ROLE payments_migration;", connection, transaction);
-                await setRoleCommand.ExecuteNonQueryAsync(cancellationToken);
-            }
+            await SetMigrationRoleIfMemberAsync(connection, transaction, cancellationToken);
         }
 
-        if (!historyExists || !await IsAppliedAsync(connection, transaction, cancellationToken))
+        if (!historyExists || !await IsAppliedAsync(connection, transaction, InitialMigrationId, cancellationToken))
         {
-            var migrationSql = await ReadMigrationSqlAsync(cancellationToken);
-            await using var migrationCommand = new NpgsqlCommand(migrationSql, connection, transaction)
-            {
-                CommandTimeout = 0
-            };
-            await migrationCommand.ExecuteNonQueryAsync(cancellationToken);
+            await ExecuteEmbeddedMigrationAsync(connection, transaction, InitialResourceSuffix, cancellationToken);
+        }
+
+        await SetMigrationRoleIfMemberAsync(connection, transaction, cancellationToken);
+        if (!await IsAppliedAsync(connection, transaction, Slice3MigrationId, cancellationToken))
+        {
+            await ExecuteEmbeddedMigrationAsync(connection, transaction, Slice3ResourceSuffix, cancellationToken);
         }
 
         await transaction.CommitAsync(cancellationToken);
@@ -117,26 +112,58 @@ public static class PaymentsSqlMigrationRunner
         return (bool)(await command.ExecuteScalarAsync(cancellationToken) ?? false);
     }
 
+    private static async Task SetMigrationRoleIfMemberAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        await using var roleCommand = new NpgsqlCommand(
+            "SELECT pg_catalog.to_regrole('payments_migration') IS NOT NULL " +
+            "AND pg_catalog.pg_has_role(current_user, 'payments_migration', 'MEMBER');",
+            connection,
+            transaction);
+        if ((bool)(await roleCommand.ExecuteScalarAsync(cancellationToken) ?? false))
+        {
+            await using var setRoleCommand = new NpgsqlCommand("SET LOCAL ROLE payments_migration;", connection, transaction);
+            await setRoleCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    private static async Task ExecuteEmbeddedMigrationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string resourceSuffix,
+        CancellationToken cancellationToken)
+    {
+        var migrationSql = await ReadMigrationSqlAsync(resourceSuffix, cancellationToken);
+        await using var migrationCommand = new NpgsqlCommand(migrationSql, connection, transaction)
+        {
+            CommandTimeout = 0
+        };
+        await migrationCommand.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private static async Task<bool> IsAppliedAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
+        string migrationId,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(
             "SELECT EXISTS (SELECT 1 FROM \"Payments\".\"__PaymentsMigrationHistory\" WHERE \"MigrationId\" = @migrationId);",
             connection,
             transaction);
-        command.Parameters.AddWithValue("migrationId", InitialMigrationId);
+        command.Parameters.AddWithValue("migrationId", migrationId);
         return (bool)(await command.ExecuteScalarAsync(cancellationToken) ?? false);
     }
 
-    private static async Task<string> ReadMigrationSqlAsync(CancellationToken cancellationToken)
+    private static async Task<string> ReadMigrationSqlAsync(string resourceSuffix, CancellationToken cancellationToken)
     {
         var assembly = typeof(PaymentsSqlMigrationRunner).Assembly;
-        var resourceName = assembly.GetManifestResourceNames().SingleOrDefault(name => name.EndsWith(ResourceSuffix, StringComparison.Ordinal));
+        var resourceName = assembly.GetManifestResourceNames().SingleOrDefault(name => name.EndsWith(resourceSuffix, StringComparison.Ordinal));
         if (resourceName is null)
         {
-            throw new InvalidOperationException($"Embedded Payments SQL migration {ResourceSuffix} was not found.");
+            throw new InvalidOperationException($"Embedded Payments SQL migration {resourceSuffix} was not found.");
         }
 
         await using var stream = assembly.GetManifestResourceStream(resourceName)

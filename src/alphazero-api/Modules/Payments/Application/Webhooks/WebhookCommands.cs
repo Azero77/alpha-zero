@@ -1,7 +1,11 @@
 using System.Text;
 using System.Text.Json;
+using AlphaZero.Modules.Payments.Application.Ledger;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Purchases;
+using AlphaZero.Modules.Payments.Domain.Checkout;
+using AlphaZero.Modules.Payments.Domain.Finance;
+using AlphaZero.Modules.Payments.Domain.Ledger;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Application;
 using AlphaZero.Shared.Domain;
@@ -19,7 +23,9 @@ public sealed record VerifiedProviderWebhook(
     string EventType,
     string? ExternalObjectId,
     ProviderEnvironment Environment,
-    bool? Livemode);
+    bool? Livemode,
+    IReadOnlyList<Guid>? ProviderAccountIds = null,
+    bool IsBatch = false);
 
 public sealed record StoredProviderWebhook(
     Guid EventId,
@@ -36,27 +42,70 @@ public sealed record StoredProviderWebhook(
     WebhookProcessingOutcome? ProcessingOutcome,
     string PayloadJson);
 
-public sealed record NormalizedCapture(
-    Guid CheckoutSessionId,
-    Guid ProviderAccountId,
-    string ExternalTransactionId,
-    string? ExternalPaymentId,
-    string? ExternalObjectId,
-    decimal SettlementGross,
-    string SettlementCurrency,
-    decimal ProviderFee,
-    decimal PresentmentAmount,
-    string PresentmentCurrency,
-    decimal? FxRate,
-    DateTime OccurredAt,
-    bool VerifiedLatePayment);
+public abstract record NormalizedWebhookAction
+{
+    private NormalizedWebhookAction() { }
+
+    public sealed record ExactCapture(
+        Guid CheckoutSessionId,
+        Guid ProviderAccountId,
+        string ExternalTransactionId,
+        string? ExternalPaymentId,
+        string? ExternalObjectId,
+        decimal SettlementGross,
+        string SettlementCurrency,
+        decimal ProviderFee,
+        decimal PresentmentAmount,
+        string PresentmentCurrency,
+        decimal? FxRate,
+        DateTime OccurredAt,
+        bool VerifiedLatePayment) : NormalizedWebhookAction;
+
+    public sealed record UnappliedReceipt(
+        Guid ProviderAccountId,
+        string ExternalTransactionId,
+        string? ExternalPaymentId,
+        string? ExternalObjectId,
+        ProviderTransactionType TransactionType,
+        decimal Amount,
+        string Currency,
+        decimal ProviderFee,
+        DateTime OccurredAt,
+        string Description,
+        string Reason,
+        Guid? CheckoutSessionId = null,
+        bool ExpireLinkedSession = false) : NormalizedWebhookAction;
+
+    public sealed record CheckoutExpired(
+        Guid CheckoutSessionId,
+        Guid ProviderAccountId,
+        string? ExternalObjectId,
+        DateTime OccurredAt) : NormalizedWebhookAction;
+
+    public sealed record OutgoingTransfer(
+        Guid ProviderAccountId,
+        string ExternalTransactionId,
+        string? ExternalPaymentId,
+        string? ExternalObjectId,
+        decimal Amount,
+        string Currency,
+        decimal ProviderFee,
+        DateTime OccurredAt,
+        string? Description = null) : NormalizedWebhookAction;
+
+    public sealed record Ignored(string? Reason = null) : NormalizedWebhookAction;
+}
 
 public interface IProviderEventNormalizer
 {
     string ProviderName { get; }
-    Task<ErrorOr<VerifiedProviderWebhook>> VerifyAsync(IReadOnlyDictionary<string, string> headers,
-        ReadOnlyMemory<byte> rawBody, CancellationToken cancellationToken);
-    Task<ErrorOr<NormalizedCapture?>> NormalizeCaptureAsync(StoredProviderWebhook webhook,
+    Task<ErrorOr<VerifiedProviderWebhook>> VerifyAsync(
+        IReadOnlyDictionary<string, string> headers,
+        ReadOnlyMemory<byte> rawBody,
+        string? callbackEventType,
+        CancellationToken cancellationToken);
+    Task<ErrorOr<IReadOnlyList<NormalizedWebhookAction>>> NormalizeAsync(
+        StoredProviderWebhook webhook,
         CancellationToken cancellationToken);
 }
 
@@ -72,13 +121,22 @@ public interface IWebhookStore
         CancellationToken cancellationToken);
     Task<IReadOnlyList<Guid>> FindRedriveCandidatesAsync(DateTime staleBefore, int limit,
         CancellationToken cancellationToken);
+    Task<bool> AccountsMatchEnvelopeAsync(string providerName, ProviderEnvironment environment,
+        IReadOnlyCollection<Guid> providerAccountIds, CancellationToken cancellationToken);
 }
 
-public sealed record ReceiveProviderWebhook(string ProviderName, IReadOnlyDictionary<string, string> Headers,
-    byte[] RawBody) : ICommand<WebhookIngestResult>;
+public sealed record ReceiveProviderWebhook(
+    string ProviderName,
+    IReadOnlyDictionary<string, string> Headers,
+    byte[] RawBody,
+    string? CallbackEventType = null) : ICommand<WebhookIngestResult>;
 
 /// <summary>Signature verification runs before the transactional ingest phase and before any write.</summary>
-public sealed class ReceiveProviderWebhookHandler(IProviderCapabilityRegistry capabilities, ISender sender, IClock clock)
+public sealed class ReceiveProviderWebhookHandler(
+    IProviderCapabilityRegistry capabilities,
+    IWebhookStore store,
+    ISender sender,
+    IClock clock)
     : IRequestHandler<ReceiveProviderWebhook, ErrorOr<WebhookIngestResult>>
 {
     public async Task<ErrorOr<WebhookIngestResult>> Handle(ReceiveProviderWebhook request,
@@ -89,10 +147,16 @@ public sealed class ReceiveProviderWebhookHandler(IProviderCapabilityRegistry ca
         var normalizer = capabilities.ResolveEventNormalizer(provider.Value);
         if (normalizer.IsError) return normalizer.Errors;
 
-        var verified = await normalizer.Value.VerifyAsync(request.Headers, request.RawBody, cancellationToken);
+        var verified = await normalizer.Value.VerifyAsync(
+            request.Headers, request.RawBody, request.CallbackEventType, cancellationToken);
         if (verified.IsError) return verified.Errors;
-        if (!IsValid(verified.Value))
+        if (!TryNormalizeEnvelope(verified.Value, out var normalizedEnvelope, out var accountIds))
             return Error.Validation("Webhook.Envelope", "Verified webhook identity fields are invalid.");
+
+        if (!await store.AccountsMatchEnvelopeAsync(
+                provider.Value.Value, normalizedEnvelope.Environment, accountIds, cancellationToken))
+            return Error.Validation("Webhook.ProviderAccount",
+                "Verified webhook account groups do not match configured Provider Accounts for this provider and environment.");
 
         string payloadJson;
         try
@@ -106,14 +170,62 @@ public sealed class ReceiveProviderWebhookHandler(IProviderCapabilityRegistry ca
         }
 
         return await sender.Send(new IngestVerifiedProviderWebhook(Guid.CreateVersion7(), request.ProviderName,
-            verified.Value, payloadJson, clock.Now), cancellationToken);
+            normalizedEnvelope, payloadJson, clock.Now), cancellationToken);
     }
 
-    private static bool IsValid(VerifiedProviderWebhook webhook) =>
-        webhook.ProviderAccountId is { } accountId && accountId != Guid.Empty
-        && !string.IsNullOrWhiteSpace(webhook.ExternalEventId) && webhook.ExternalEventId.Length <= 255
-        && !string.IsNullOrWhiteSpace(webhook.EventType) && webhook.EventType.Length <= 64
-        && (webhook.ExternalObjectId is null || webhook.ExternalObjectId.Length <= 255);
+    private static bool TryNormalizeEnvelope(
+        VerifiedProviderWebhook webhook,
+        out VerifiedProviderWebhook normalized,
+        out Guid[] accountIds)
+    {
+        normalized = webhook;
+        accountIds = [];
+
+        if (string.IsNullOrWhiteSpace(webhook.ExternalEventId) || webhook.ExternalEventId.Length > 255
+            || string.IsNullOrWhiteSpace(webhook.EventType) || webhook.EventType.Length > 64)
+            return false;
+
+        if (webhook.Livemode is { } livemode && livemode != (webhook.Environment == ProviderEnvironment.Live))
+            return false;
+
+        if (webhook.ProviderAccountIds is { } explicitIds)
+        {
+            if (explicitIds.Any(id => id == Guid.Empty)) return false;
+            accountIds = explicitIds.Distinct().ToArray();
+        }
+        else if (webhook.ProviderAccountId is { } singleId)
+        {
+            if (singleId == Guid.Empty) return false;
+            accountIds = [singleId];
+        }
+
+        if (!webhook.IsBatch)
+        {
+            if (webhook.ProviderAccountId is not { } accountId || accountId == Guid.Empty)
+                return false;
+            if (accountIds.Length != 1 || accountIds[0] != accountId)
+                return false;
+            if (webhook.ExternalObjectId is not null && webhook.ExternalObjectId.Length > 255)
+                return false;
+            return true;
+        }
+
+        if (webhook.ExternalObjectId is not null)
+            return false;
+
+        if (accountIds.Length == 1)
+        {
+            if (webhook.ProviderAccountId is { } singleAccount && singleAccount != accountIds[0])
+                return false;
+            normalized = webhook with { ProviderAccountId = accountIds[0] };
+            return true;
+        }
+
+        if (webhook.ProviderAccountId is not null)
+            return false;
+
+        return true;
+    }
 }
 
 public sealed record IngestVerifiedProviderWebhook(Guid EventId, string ProviderName,
@@ -141,7 +253,9 @@ public sealed record WebhookProcessingResult(WebhookProcessingOutcome Outcome, G
 
 public sealed record ProcessWebhookEvent(Guid EventId) : ICommand<WebhookProcessingResult>;
 
-public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderCapabilityRegistry capabilities,
+public sealed class ProcessWebhookEventHandler(
+    IWebhookStore store,
+    IProviderCapabilityRegistry capabilities,
     ISender sender) : IRequestHandler<ProcessWebhookEvent, ErrorOr<WebhookProcessingResult>>
 {
     public async Task<ErrorOr<WebhookProcessingResult>> Handle(ProcessWebhookEvent request,
@@ -157,34 +271,53 @@ public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderCap
         if (provider.IsError) return await FailAsync(request.EventId, provider.Errors, cancellationToken);
         var normalizer = capabilities.ResolveEventNormalizer(provider.Value);
         if (normalizer.IsError) return await FailAsync(request.EventId, normalizer.Errors, cancellationToken);
-        var normalized = await normalizer.Value.NormalizeCaptureAsync(webhook, cancellationToken);
-        if (normalized.IsError) return await FailAsync(request.EventId, normalized.Errors, cancellationToken);
-        if (normalized.Value is null)
-        {
-            await sender.Send(new MarkWebhookOutcome(request.EventId, WebhookProcessingOutcome.Skipped),
-                cancellationToken);
-            return new WebhookProcessingResult(WebhookProcessingOutcome.Skipped);
-        }
-        if (webhook.ProviderAccountId is { } accountId && accountId != normalized.Value.ProviderAccountId)
-            return await FailAsync(request.EventId,
-                [Error.Conflict("Webhook.ProviderAccount", "Normalized movement does not match the webhook Provider Account.")],
-                cancellationToken);
 
-        var capture = normalized.Value;
-        var result = await sender.Send(new CapturePurchase(capture.CheckoutSessionId, capture.ProviderAccountId,
-            capture.ExternalTransactionId, capture.ExternalPaymentId, capture.ExternalObjectId,
-            capture.SettlementGross, capture.SettlementCurrency, capture.ProviderFee, capture.PresentmentAmount,
-            capture.PresentmentCurrency, capture.FxRate, capture.OccurredAt, capture.VerifiedLatePayment,
-            request.EventId), cancellationToken);
+        var normalized = await normalizer.Value.NormalizeAsync(webhook, cancellationToken);
+        if (normalized.IsError) return await FailAsync(request.EventId, normalized.Errors, cancellationToken);
+
+        var accountValidation = await ValidateActionAccountsAsync(webhook, normalized.Value, cancellationToken);
+        if (accountValidation.IsError) return await FailAsync(request.EventId, accountValidation.Errors, cancellationToken);
+
+        var result = await sender.Send(new ProcessWebhookBatch(request.EventId, normalized.Value), cancellationToken);
         if (result.IsError)
         {
             if (result.FirstError.Code == "Webhook.AlreadyProcessed")
                 return new WebhookProcessingResult(WebhookProcessingOutcome.Duplicate);
             return await FailAsync(request.EventId, result.Errors, cancellationToken);
         }
-        return new WebhookProcessingResult(result.Value.IsDuplicate
-            ? WebhookProcessingOutcome.Duplicate
-            : WebhookProcessingOutcome.Processed, result.Value.Purchase.Id);
+
+        return result.Value;
+    }
+
+    private async Task<ErrorOr<Success>> ValidateActionAccountsAsync(
+        StoredProviderWebhook webhook,
+        IReadOnlyList<NormalizedWebhookAction> actions,
+        CancellationToken cancellationToken)
+    {
+        var actionAccounts = actions
+            .Select(action => action switch
+            {
+                NormalizedWebhookAction.ExactCapture cap => (Guid?)cap.ProviderAccountId,
+                NormalizedWebhookAction.UnappliedReceipt unapplied => unapplied.ProviderAccountId,
+                NormalizedWebhookAction.CheckoutExpired expired => expired.ProviderAccountId,
+                NormalizedWebhookAction.OutgoingTransfer outgoing => outgoing.ProviderAccountId,
+                _ => null
+            })
+            .Where(id => id.HasValue)
+            .Select(id => id!.Value)
+            .Distinct()
+            .ToArray();
+
+        if (webhook.ProviderAccountId is { } pinnedAccountId && actionAccounts.Any(id => id != pinnedAccountId))
+            return Error.Conflict("Webhook.ProviderAccount",
+                "Normalized movement does not match the webhook Provider Account.");
+
+        if (actionAccounts.Length > 0 && !await store.AccountsMatchEnvelopeAsync(
+                webhook.ProviderName, webhook.Environment, actionAccounts, cancellationToken))
+            return Error.Conflict("Webhook.ProviderAccount",
+                "Normalized action Provider Account does not match the webhook provider and environment.");
+
+        return Result.Success;
     }
 
     private async Task<ErrorOr<WebhookProcessingResult>> FailAsync(Guid eventId, List<Error> errors,
@@ -192,6 +325,350 @@ public sealed class ProcessWebhookEventHandler(IWebhookStore store, IProviderCap
     {
         await sender.Send(new MarkWebhookOutcome(eventId, WebhookProcessingOutcome.Failed), cancellationToken);
         return errors;
+    }
+}
+
+internal sealed record ProcessWebhookBatch(
+    Guid EventId,
+    IReadOnlyList<NormalizedWebhookAction> Actions) : ICommand<WebhookProcessingResult>, ITransactionalCommand;
+
+internal sealed class ProcessWebhookBatchHandler(
+    IWebhookStore webhooks,
+    IPurchaseCaptureRepository repository,
+    ILedgerWriter ledgerWriter,
+    IPublishEndpoint publisher,
+    IClock clock) : IRequestHandler<ProcessWebhookBatch, ErrorOr<WebhookProcessingResult>>
+{
+    public async Task<ErrorOr<WebhookProcessingResult>> Handle(
+        ProcessWebhookBatch request,
+        CancellationToken cancellationToken)
+    {
+        var webhook = await webhooks.LockForProcessingAsync(request.EventId, cancellationToken);
+        if (webhook is null) return Error.NotFound("Webhook.NotFound", "Webhook event was not found.");
+        if (webhook.ProcessingOutcome is WebhookProcessingOutcome.Processed
+            or WebhookProcessingOutcome.Duplicate or WebhookProcessingOutcome.Skipped)
+            return new WebhookProcessingResult(WebhookProcessingOutcome.Duplicate);
+
+        var anyApplied = false;
+        var anyDuplicate = false;
+        Guid? firstPurchaseId = null;
+
+        foreach (var action in request.Actions)
+        {
+            switch (action)
+            {
+                case NormalizedWebhookAction.ExactCapture capture:
+                    var captureOutcome = await ApplyExactCaptureAsync(request.EventId, capture, cancellationToken);
+                    if (captureOutcome.IsError) return captureOutcome.Errors;
+                    firstPurchaseId ??= captureOutcome.Value.Purchase.Id;
+                    if (captureOutcome.Value.IsDuplicate) anyDuplicate = true;
+                    else anyApplied = true;
+                    break;
+
+                case NormalizedWebhookAction.UnappliedReceipt unapplied:
+                    var unappliedOutcome = await ApplyUnappliedReceiptAsync(request.EventId, unapplied, cancellationToken);
+                    if (unappliedOutcome.IsError) return unappliedOutcome.Errors;
+                    if (unappliedOutcome.Value) anyApplied = true;
+                    else anyDuplicate = true;
+                    break;
+
+                case NormalizedWebhookAction.CheckoutExpired expired:
+                    var expiredOutcome = await ApplyCheckoutExpiredAsync(expired, cancellationToken);
+                    if (expiredOutcome.IsError) return expiredOutcome.Errors;
+                    if (expiredOutcome.Value) anyApplied = true;
+                    break;
+
+                case NormalizedWebhookAction.OutgoingTransfer outgoing:
+                    var outgoingOutcome = await ApplyOutgoingTransferAsync(request.EventId, outgoing, cancellationToken);
+                    if (outgoingOutcome.IsError) return outgoingOutcome.Errors;
+                    if (outgoingOutcome.Value) anyApplied = true;
+                    else anyDuplicate = true;
+                    break;
+
+                case NormalizedWebhookAction.Ignored:
+                    break;
+
+                default:
+                    return Error.Validation("Webhook.UnsupportedAction", $"Unsupported normalized action: {action.GetType().Name}.");
+            }
+        }
+
+        var outcome = anyApplied
+            ? WebhookProcessingOutcome.Processed
+            : anyDuplicate
+                ? WebhookProcessingOutcome.Duplicate
+                : WebhookProcessingOutcome.Skipped;
+
+        await webhooks.MarkOutcomeAsync(request.EventId, outcome, clock.Now, cancellationToken);
+        return new WebhookProcessingResult(outcome, firstPurchaseId);
+    }
+
+    private async Task<ErrorOr<CapturePurchaseResult>> ApplyExactCaptureAsync(
+        Guid eventId,
+        NormalizedWebhookAction.ExactCapture capture,
+        CancellationToken cancellationToken)
+    {
+        var gross = Money.Create(capture.SettlementGross, capture.SettlementCurrency);
+        if (gross.IsError) return gross.Errors;
+        var fee = Money.Create(capture.ProviderFee, capture.SettlementCurrency, allowZero: true);
+        if (fee.IsError) return fee.Errors;
+        var presentment = Money.Create(capture.PresentmentAmount, capture.PresentmentCurrency);
+        if (presentment.IsError) return presentment.Errors;
+
+        var movement = ProviderTransaction.Record(
+            Guid.CreateVersion7(),
+            capture.ProviderAccountId,
+            eventId,
+            capture.ExternalTransactionId,
+            capture.ExternalPaymentId,
+            capture.ExternalObjectId,
+            ProviderTransactionType.Capture,
+            ProviderTransactionDirection.Incoming,
+            gross.Value,
+            fee.Value,
+            capture.OccurredAt,
+            clock.Now);
+        if (movement.IsError) return movement.Errors;
+
+        var captureRequest = new CapturePurchase(
+            capture.CheckoutSessionId,
+            capture.ProviderAccountId,
+            capture.ExternalTransactionId,
+            capture.ExternalPaymentId,
+            capture.ExternalObjectId,
+            capture.SettlementGross,
+            capture.SettlementCurrency,
+            capture.ProviderFee,
+            capture.PresentmentAmount,
+            capture.PresentmentCurrency,
+            capture.FxRate,
+            capture.OccurredAt,
+            capture.VerifiedLatePayment,
+            eventId);
+
+        return await PurchaseCaptureExecutor.ExecuteAsync(
+            repository, ledgerWriter, publisher, clock,
+            captureRequest, movement.Value, gross.Value, fee.Value, presentment.Value,
+            cancellationToken);
+    }
+
+    private async Task<ErrorOr<bool>> ApplyUnappliedReceiptAsync(
+        Guid eventId,
+        NormalizedWebhookAction.UnappliedReceipt action,
+        CancellationToken cancellationToken)
+    {
+        if (action.TransactionType is not (ProviderTransactionType.Capture or ProviderTransactionType.Transfer))
+            return Error.Validation("Webhook.UnappliedTransactionType",
+                "Unapplied receipts must originate from a Capture or Transfer movement.");
+        if (string.IsNullOrWhiteSpace(action.Description))
+            return Error.Validation("Webhook.UnappliedDescription",
+                "Unapplied receipts require a non-empty description.");
+
+        var amount = Money.Create(action.Amount, action.Currency);
+        if (amount.IsError) return amount.Errors;
+        var fee = Money.Create(action.ProviderFee, action.Currency, allowZero: true);
+        if (fee.IsError) return fee.Errors;
+
+        var movement = ProviderTransaction.Record(
+            Guid.CreateVersion7(),
+            action.ProviderAccountId,
+            eventId,
+            action.ExternalTransactionId,
+            action.ExternalPaymentId,
+            action.ExternalObjectId,
+            action.TransactionType,
+            ProviderTransactionDirection.Incoming,
+            amount.Value,
+            fee.Value,
+            action.OccurredAt,
+            clock.Now);
+        if (movement.IsError) return movement.Errors;
+
+        await repository.LockMovementIdentityAsync(action.ProviderAccountId, action.ExternalTransactionId, cancellationToken);
+        var existing = await repository.FindMovementAsync(action.ProviderAccountId, action.ExternalTransactionId, cancellationToken);
+        if (existing is not null)
+        {
+            if (!PurchaseCaptureExecutor.MovementMatches(existing, movement.Value))
+                return Error.Conflict("Webhook.MovementDisagrees",
+                    "A Provider Transaction with this identity has different immutable money facts.");
+
+            if (action.CheckoutSessionId is { } existingSessionId && action.ExpireLinkedSession)
+            {
+                var sessionExpire = await TryExpirePendingSessionAsync(
+                    existingSessionId, action.ProviderAccountId, clock.Now, "CheckoutSessionExpiredFromNonExactReceipt", cancellationToken);
+                if (sessionExpire.IsError) return sessionExpire.Errors;
+            }
+            return false;
+        }
+
+        await repository.AddMovementAsync(movement.Value, cancellationToken);
+        await repository.FlushPendingRowsAsync(cancellationToken);
+
+        var accounts = await repository.GetUnappliedAccountsAsync(action.ProviderAccountId, amount.Value.Currency, cancellationToken);
+        if (!accounts.ContainsKey(LedgerAccountRole.ProviderAsset) || !accounts.ContainsKey(LedgerAccountRole.UnappliedFunds))
+            return Error.Conflict("Webhook.StructuralAccountsMissing",
+                "Required structural Ledger accounts for UnappliedReceipt are not provisioned.");
+
+        var posting = LedgerPostingFactory.UnappliedReceipt(
+            Guid.CreateVersion7(),
+            action.ProviderAccountId,
+            movement.Value.Id,
+            amount.Value,
+            accounts[LedgerAccountRole.ProviderAsset],
+            accounts[LedgerAccountRole.UnappliedFunds],
+            action.OccurredAt,
+            action.Description,
+            action.ExternalObjectId);
+        if (posting.IsError) return posting.Errors;
+
+        var ledgerEntryId = await ledgerWriter.PostAsync(posting.Value, cancellationToken);
+        await repository.AddAuditAsync(
+            null,
+            movement.Value.Id,
+            "UnappliedReceiptRecorded",
+            JsonSerializer.Serialize(new { ledgerEntryId, reason = action.Reason, description = action.Description }),
+            action.OccurredAt,
+            cancellationToken);
+        await repository.AddReconciliationFindingAsync(
+            action.ProviderAccountId,
+            "UnappliedReceipts",
+            "Warning",
+            string.IsNullOrWhiteSpace(action.Reason) ? "UnappliedReceipt" : action.Reason,
+            movement.Value.Id,
+            action.Description,
+            clock.Now,
+            cancellationToken);
+
+        if (action.CheckoutSessionId is { } sessionId && action.ExpireLinkedSession)
+        {
+            var sessionExpire = await TryExpirePendingSessionAsync(
+                sessionId, action.ProviderAccountId, clock.Now, "CheckoutSessionExpiredFromNonExactReceipt", cancellationToken);
+            if (sessionExpire.IsError) return sessionExpire.Errors;
+        }
+
+        await repository.FlushPendingRowsAsync(cancellationToken);
+        return true;
+    }
+
+    private async Task<ErrorOr<bool>> ApplyCheckoutExpiredAsync(
+        NormalizedWebhookAction.CheckoutExpired action,
+        CancellationToken cancellationToken)
+    {
+        var session = await repository.GetCheckoutSessionAsync(action.CheckoutSessionId, cancellationToken);
+        if (session is null)
+            return Error.NotFound("CheckoutSession.NotFound", "Checkout Session was not found.");
+
+        var expectedAccountId = await repository.GetProviderAccountForRouteAsync(session.ProviderCurrencyRouteId, cancellationToken);
+        if (expectedAccountId != action.ProviderAccountId)
+            return Error.Conflict("CheckoutSession.ProviderAccount",
+                "Checkout expiration belongs to a different Provider Account.");
+
+        if (session.Status is CheckoutSessionStatus.Expired or CheckoutSessionStatus.Completed)
+            return false;
+
+        var expired = session.Expire(action.OccurredAt);
+        if (expired.IsError) return expired.Errors;
+
+        await repository.UpdateCheckoutSessionAsync(session, cancellationToken);
+        await repository.AddAuditAsync(
+            session.TenantId,
+            session.Id,
+            "CheckoutSessionExpired",
+            JsonSerializer.Serialize(new { externalObjectId = action.ExternalObjectId }),
+            action.OccurredAt,
+            cancellationToken);
+        await repository.FlushPendingRowsAsync(cancellationToken);
+        return true;
+    }
+
+    private async Task<ErrorOr<bool>> TryExpirePendingSessionAsync(
+        Guid sessionId,
+        Guid providerAccountId,
+        DateTime occurredAt,
+        string auditAction,
+        CancellationToken cancellationToken)
+    {
+        var session = await repository.GetCheckoutSessionAsync(sessionId, cancellationToken);
+        if (session is null) return true;
+
+        var expectedAccountId = await repository.GetProviderAccountForRouteAsync(session.ProviderCurrencyRouteId, cancellationToken);
+        if (expectedAccountId != providerAccountId)
+            return Error.Conflict("CheckoutSession.ProviderAccount",
+                "Checkout session belongs to a different Provider Account.");
+
+        if (session.Status != CheckoutSessionStatus.Pending)
+            return true;
+
+        var expired = session.Expire(occurredAt);
+        if (expired.IsError) return expired.Errors;
+
+        await repository.UpdateCheckoutSessionAsync(session, cancellationToken);
+        await repository.AddAuditAsync(
+            session.TenantId,
+            session.Id,
+            auditAction,
+            JsonSerializer.Serialize(new { providerAccountId }),
+            occurredAt,
+            cancellationToken);
+        return true;
+    }
+
+    private async Task<ErrorOr<bool>> ApplyOutgoingTransferAsync(
+        Guid eventId,
+        NormalizedWebhookAction.OutgoingTransfer action,
+        CancellationToken cancellationToken)
+    {
+        var amount = Money.Create(action.Amount, action.Currency);
+        if (amount.IsError) return amount.Errors;
+        var fee = Money.Create(action.ProviderFee, action.Currency, allowZero: true);
+        if (fee.IsError) return fee.Errors;
+
+        var movement = ProviderTransaction.Record(
+            Guid.CreateVersion7(),
+            action.ProviderAccountId,
+            eventId,
+            action.ExternalTransactionId,
+            action.ExternalPaymentId,
+            action.ExternalObjectId,
+            ProviderTransactionType.Transfer,
+            ProviderTransactionDirection.Outgoing,
+            amount.Value,
+            fee.Value,
+            action.OccurredAt,
+            clock.Now);
+        if (movement.IsError) return movement.Errors;
+
+        await repository.LockMovementIdentityAsync(action.ProviderAccountId, action.ExternalTransactionId, cancellationToken);
+        var existing = await repository.FindMovementAsync(action.ProviderAccountId, action.ExternalTransactionId, cancellationToken);
+        if (existing is not null)
+        {
+            if (!PurchaseCaptureExecutor.MovementMatches(existing, movement.Value))
+                return Error.Conflict("Webhook.MovementDisagrees",
+                    "A Provider Transaction with this identity has different immutable money facts.");
+            return false;
+        }
+
+        await repository.AddMovementAsync(movement.Value, cancellationToken);
+        await repository.FlushPendingRowsAsync(cancellationToken);
+
+        if (!await repository.IsMovementLinkedToApprovedCaseOrSettlementAsync(movement.Value.Id, cancellationToken))
+        {
+            var detail = string.IsNullOrWhiteSpace(action.Description)
+                ? $"Unlinked outgoing transfer {action.ExternalTransactionId}"
+                : action.Description;
+            await repository.AddReconciliationFindingAsync(
+                action.ProviderAccountId,
+                "LedgerVsProvider",
+                "Warning",
+                "UnlinkedOutgoingTransfer",
+                movement.Value.Id,
+                detail,
+                clock.Now,
+                cancellationToken);
+        }
+
+        await repository.FlushPendingRowsAsync(cancellationToken);
+        return true;
     }
 }
 

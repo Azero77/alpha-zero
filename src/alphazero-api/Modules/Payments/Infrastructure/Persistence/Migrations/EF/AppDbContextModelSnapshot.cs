@@ -528,6 +528,9 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                         .HasMaxLength(1024)
                         .HasColumnType("character varying(1024)");
 
+                    b.Property<Guid?>("ResolutionProviderTransactionId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTime?>("ResolvedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -563,6 +566,9 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
 
                     b.HasIndex(new[] { "ProviderTransactionId" }, "IX_PaymentReviewCases_ProviderTransactionId");
 
+                    b.HasIndex(new[] { "ResolutionProviderTransactionId" }, "IX_PaymentReviewCases_ResolutionProviderTransactionId")
+                        .HasFilter("(\"ResolutionProviderTransactionId\" IS NOT NULL)");
+
                     b.HasIndex(new[] { "PurchaseId" }, "IX_PaymentReviewCases_PurchaseId");
 
                     b.HasIndex(new[] { "SourceAccountId" }, "IX_PaymentReviewCases_SourceAccountId");
@@ -574,6 +580,10 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                     b.HasIndex(new[] { "ProviderTransactionId" }, "UQ_PaymentReviewCases_Open_ProviderTransaction")
                         .IsUnique()
                         .HasFilter("((\"ProviderTransactionId\" IS NOT NULL) AND ((\"Status\")::text = 'Open'::text))");
+
+                    b.HasIndex(new[] { "ResolutionProviderTransactionId" }, "UQ_PaymentReviewCases_ResolutionProviderTransactionId")
+                        .IsUnique()
+                        .HasFilter("(\"ResolutionProviderTransactionId\" IS NOT NULL)");
 
                     b.ToTable("PaymentReviewCases", "Payments");
                 });
@@ -1915,6 +1925,12 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                         .OnDelete(DeleteBehavior.Restrict)
                         .HasConstraintName("PaymentReviewCases_ProviderTransactionId_fkey");
 
+                    b.HasOne("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.ProviderTransactionDataModel", "ResolutionProviderTransaction")
+                        .WithOne("ResolutionPaymentReviewCase")
+                        .HasForeignKey("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.PaymentReviewCaseDataModel", "ResolutionProviderTransactionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .HasConstraintName("PaymentReviewCases_ResolutionProviderTransactionId_fkey");
+
                     b.HasOne("AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.PurchaseDataModel", "Purchase")
                         .WithMany("PaymentReviewCases")
                         .HasForeignKey("PurchaseId")
@@ -1938,6 +1954,8 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                     b.Navigation("ProviderTransaction");
 
                     b.Navigation("Purchase");
+
+                    b.Navigation("ResolutionProviderTransaction");
 
                     b.Navigation("SourceAccount");
                 });
@@ -2454,6 +2472,8 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Persistence.Migrations.EF
                     b.Navigation("Purchase");
 
                     b.Navigation("Refunds");
+
+                    b.Navigation("ResolutionPaymentReviewCase");
 
                     b.Navigation("Settlements");
                 });

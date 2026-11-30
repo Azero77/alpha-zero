@@ -37,6 +37,8 @@ public partial class ProviderTransactionDataModel
 
     public virtual PaymentReviewCaseDataModel? PaymentReviewCase { get; set; }
 
+    public virtual PaymentReviewCaseDataModel? ResolutionPaymentReviewCase { get; set; }
+
     public virtual ProviderAccountDataModel ProviderAccount { get; set; } = null!;
 
     public virtual PurchaseDataModel? Purchase { get; set; }
