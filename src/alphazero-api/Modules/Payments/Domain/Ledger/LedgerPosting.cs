@@ -83,8 +83,9 @@ public sealed class LedgerPosting
                 settlementId, disputeId, paymentReviewCaseId))
             return Error.Validation("LedgerPosting.ReferenceSet", "Ledger typed references must exactly match the entry type.");
         return new LedgerPosting(id, type, tenantId, providerAccountId, providerTransactionId, purchaseId,
-            refundId, settlementId, disputeId, paymentReviewCaseId, externalObjectId, effectiveAt, materialized,
-            description, createdByUserId);
+            refundId, settlementId, disputeId, paymentReviewCaseId, externalObjectId,
+            effectiveAt is { } ea ? PaymentTimestamps.NormalizeUtc(ea) : null,
+            materialized, description, createdByUserId);
     }
 
     private static bool ReferencesAreExact(LedgerEntryType type, Guid? providerAccountId, Guid? providerTransactionId,

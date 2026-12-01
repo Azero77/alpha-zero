@@ -451,6 +451,63 @@ public sealed class ShamCashCheckoutAndResilienceTests
     }
 
     [Fact]
+    public async Task Session_expired_401_maps_to_session_expired_without_secret_cache_bypass()
+    {
+        var secrets = new StubSecretResolver(new Dictionary<string, string>
+        {
+            ["cred-secret"] = "valid-api-token"
+        }, rotatedValues: new Dictionary<string, string>
+        {
+            ["cred-secret"] = "rotated-api-token"
+        });
+
+        var callCount = 0;
+        var handler = new StubHttpHandler((_, _) =>
+        {
+            callCount++;
+            return Task.FromResult(JsonResponse(HttpStatusCode.Unauthorized,
+                """{ "status": "error", "code": "SHAMCASH_SESSION_EXPIRED", "message": "Wallet session expired", "data": null }"""));
+        });
+
+        await using var sp = BuildResilientClientProvider(handler, secretResolver: secrets);
+        var apiClient = sp.GetRequiredService<ShamCashApiClient>();
+
+        var result = await apiClient.GetBalancesAsync("cred-secret", "acc_1", CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.FirstError.Code.Should().Be("ShamCash.SHAMCASH_SESSION_EXPIRED");
+        callCount.Should().Be(1);
+        secrets.BypassCalls.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, "SUBSCRIPTION_UNAVAILABLE", "ShamCash.SUBSCRIPTION_UNAVAILABLE")]
+    [InlineData(HttpStatusCode.Forbidden, "PAID_SUBSCRIPTION_REQUIRED", "ShamCash.PAID_SUBSCRIPTION_REQUIRED")]
+    [InlineData(HttpStatusCode.Conflict, "RECEIVER_ADDRESS_UNAVAILABLE", "ShamCash.RECEIVER_ADDRESS_UNAVAILABLE")]
+    [InlineData(HttpStatusCode.Unauthorized, "AUTH_MISSING", "ShamCash.AuthenticationFailed")]
+    [InlineData(HttpStatusCode.Unauthorized, null, "ShamCash.AuthenticationFailed")]
+    public async Task Envelope_code_drives_error_mapping_before_http_status_fallback(
+        HttpStatusCode statusCode,
+        string? envelopeCode,
+        string expectedErrorCode)
+    {
+        var secrets = new StubSecretResolver(new Dictionary<string, string> { ["cred-secret"] = "token-1" });
+        var body = envelopeCode is null
+            ? """{ "status": "error", "message": "unauthorized", "data": null }"""
+            : $$"""{ "status": "error", "code": "{{envelopeCode}}", "message": "err", "data": null }""";
+
+        var handler = new StubHttpHandler((_, _) => Task.FromResult(JsonResponse(statusCode, body)));
+
+        await using var sp = BuildResilientClientProvider(handler, secretResolver: secrets);
+        var apiClient = sp.GetRequiredService<ShamCashApiClient>();
+
+        var result = await apiClient.GetBalancesAsync("cred-secret", "acc_1", CancellationToken.None);
+
+        result.IsError.Should().BeTrue();
+        result.FirstError.Code.Should().Be(expectedErrorCode);
+    }
+
+    [Fact]
     public async Task Get_429_records_shared_cooldown_across_balances_transactions_and_invoice_reads_and_formats_iso_offsets()
     {
         var secrets = new StubSecretResolver(new Dictionary<string, string> { ["cred-secret"] = "token-1" });

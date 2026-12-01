@@ -86,7 +86,8 @@ public sealed class ProviderConfiguration : AggregateRoot
         DateTime now)
     {
         var route = ProviderCurrencyRoute.Create(routeId, Id, integrationCurrency, settlementCurrency, presentmentMode,
-            enabled, shortHoldDays, reserveRate, disputeHoldDays, requiresDailyReconciliation, adapterSupportsRoute);
+            enabled, shortHoldDays, reserveRate, disputeHoldDays, requiresDailyReconciliation, adapterSupportsRoute,
+            Provider);
         if (route.IsError) return route.Errors;
         var existing = _routes.FindIndex(candidate => candidate.Id == routeId
             || candidate.IntegrationCurrency == integrationCurrency);
@@ -115,7 +116,8 @@ public sealed record ProviderCurrencyRoute(Guid Id, Guid ProviderAccountId, stri
 {
     public static ErrorOr<ProviderCurrencyRoute> Create(Guid id, Guid providerAccountId, string integrationCurrency,
         string settlementCurrency, PresentmentMode presentmentMode, bool isEnabled, short shortHoldDays,
-        decimal reserveRate, short disputeHoldDays, bool requiresDailyReconciliation, bool adapterSupportsRoute)
+        decimal reserveRate, short disputeHoldDays, bool requiresDailyReconciliation, bool adapterSupportsRoute,
+        ProviderName? provider = null)
     {
         if (id == Guid.Empty || providerAccountId == Guid.Empty)
             return Error.Validation("ProviderCurrencyRoute.Identity", "Route and Provider Account ids are required.");
@@ -127,6 +129,10 @@ public sealed record ProviderCurrencyRoute(Guid Id, Guid ProviderAccountId, stri
             return Error.Validation("ProviderCurrencyRoute.SettlementCurrency", "Integration and settlement currency must match.");
         if (shortHoldDays < 0 || disputeHoldDays < 0 || reserveRate is < 0 or > 1)
             return Error.Validation("ProviderCurrencyRoute.Risk", "Route risk values are outside the supported range.");
+        if (string.Equals(provider?.Value, "sham-cash", StringComparison.Ordinal)
+            && (shortHoldDays != 0 || reserveRate != 0m || disputeHoldDays != 0))
+            return Error.Validation("ProviderCurrencyRoute.ShamCashRisk",
+                "ShamCash routes must enforce ShortHoldDays = 0, ReserveRate = 0, and DisputeHoldDays = 0.");
         if (isEnabled && !adapterSupportsRoute)
             return Error.Conflict("ProviderCurrencyRoute.Capability", "An enabled route must be supported by a registered adapter capability.");
         return new ProviderCurrencyRoute(id, providerAccountId, integrationCurrency, settlementCurrency,

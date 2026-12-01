@@ -49,6 +49,57 @@ public sealed class PaymentSecretResolverTests
         logger.Messages.Should().NotContain(msg => msg.Contains("super-secret-dev-token", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("Testing")]
+    [InlineData("Test")]
+    public async Task Testing_environments_resolve_from_configuration_without_calling_ssm(string environmentName)
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Payments:Secrets:shamcash/test/api-key"] = "test-env-secret"
+            })
+            .Build();
+        var ssm = new StubSsmClient(_ => throw new InvalidOperationException("SSM should not be called in test environment"));
+        var resolver = new PaymentSecretResolver(
+            ssm,
+            config,
+            new StubHostEnvironment(environmentName),
+            new StubClock(DateTime.UtcNow),
+            new CapturingLogger<PaymentSecretResolver>());
+
+        var result = await resolver.ResolveAsync("shamcash/test/api-key");
+
+        result.IsError.Should().BeFalse();
+        result.Value.Should().Be("test-env-secret");
+        ssm.Calls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Explicit_configuration_opt_in_resolves_from_configuration_even_in_staging_or_production()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Payments:Secrets:UseConfiguration"] = "true",
+                ["Payments:Secrets:shamcash/staging/api-key"] = "staging-config-secret"
+            })
+            .Build();
+        var ssm = new StubSsmClient(_ => throw new InvalidOperationException("SSM should not be called when UseConfiguration=true"));
+        var resolver = new PaymentSecretResolver(
+            ssm,
+            config,
+            new StubHostEnvironment(Environments.Staging),
+            new StubClock(DateTime.UtcNow),
+            new CapturingLogger<PaymentSecretResolver>());
+
+        var result = await resolver.ResolveAsync("shamcash/staging/api-key");
+
+        result.IsError.Should().BeFalse();
+        result.Value.Should().Be("staging-config-secret");
+        ssm.Calls.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Production_resolves_from_ssm_with_decryption_caches_short_ttl_and_supports_bypass()
     {

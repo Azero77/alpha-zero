@@ -47,15 +47,6 @@ public sealed class UpdateAcademyPaymentSettingsEndpoint(PaymentsModule module)
             return;
         }
 
-        var s = result.Value;
-        await Send.OkAsync(new AcademyPaymentSettingsDto(
-            s.Id,
-            s.TenantId,
-            s.OnlineSellingEnabled,
-            s.CommissionShare,
-            s.RefundWindowDays,
-            s.UpdatedByUserId,
-            s.CreatedAt,
-            s.UpdatedAt), ct);
+        await Send.OkAsync(result.Value, ct);
     }
 }

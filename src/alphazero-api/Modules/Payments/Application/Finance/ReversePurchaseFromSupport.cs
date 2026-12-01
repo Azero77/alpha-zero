@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Aftercare;
 using AlphaZero.Modules.Payments.Application.Ledger;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Aftercare;
 using AlphaZero.Modules.Payments.Domain.Finance;
 using AlphaZero.Modules.Payments.Domain.Ledger;
@@ -20,7 +21,7 @@ public sealed record ReversePurchaseFromSupportResult(
     Guid PurchaseId,
     Guid OutgoingProviderTransactionId,
     Guid LedgerEntryId,
-    PurchaseStatus PurchaseStatus,
+    string PurchaseStatus,
     bool AccessRevocationRequested,
     bool IsDuplicate);
 
@@ -77,7 +78,7 @@ public sealed class ReversePurchaseFromSupportHandler(
                     existingPurchase.Id,
                     existingTx.Id,
                     entryId,
-                    existingPurchase.Status,
+                    existingPurchase.Status.ToString(),
                     existingPurchase.Status == PurchaseStatus.Refunded || existingRefund.RevokeAccess,
                     IsDuplicate: true);
             }
@@ -129,7 +130,7 @@ public sealed class ReversePurchaseFromSupportHandler(
             var zeroFee = Money.Create(0m, reviewCase.Amount.Currency, allowZero: true);
             if (zeroFee.IsError) return zeroFee.Errors;
 
-            var occurredAtUtc = NormalizeUtc(request.OccurredAt);
+            var occurredAtUtc = PaymentTimestamps.NormalizeUtc(request.OccurredAt);
             var recorded = ProviderTransaction.Record(
                 Guid.CreateVersion7(),
                 reviewCase.ProviderAccountId,
@@ -147,6 +148,8 @@ public sealed class ReversePurchaseFromSupportHandler(
 
             outgoingMovement = recorded.Value;
             await store.AddMovementAsync(outgoingMovement, cancellationToken);
+            // Flush movement before ExecuteUpdateAsync sets Refund/ReviewCase FKs to ProviderTransactions.
+            await store.FlushPendingRowsAsync(cancellationToken);
         }
 
         // Global lock order: PaymentReviewCase (locked) -> Refund -> Purchase -> AcademyPayable
@@ -269,16 +272,8 @@ public sealed class ReversePurchaseFromSupportHandler(
             purchase.Id,
             outgoingMovement.Id,
             ledgerEntryId,
-            purchase.Status,
+            purchase.Status.ToString(),
             shouldRevokeAccess,
             IsDuplicate: false);
-    }
-
-    private static DateTime NormalizeUtc(DateTime timestamp)
-    {
-        var utc = timestamp.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(timestamp, DateTimeKind.Utc)
-            : timestamp.ToUniversalTime();
-        return new DateTime(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMicrosecond), DateTimeKind.Utc);
     }
 }

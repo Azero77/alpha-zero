@@ -1,4 +1,3 @@
-using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Finance;
 using AlphaZero.Modules.Payments.Application.Purchases;
 using AlphaZero.Modules.Payments.Domain.Catalog;
@@ -9,8 +8,6 @@ using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Purchases;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
-using Npgsql;
 using CheckoutRow = AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities.CheckoutSessionDataModel;
 
 namespace AlphaZero.Modules.Payments.Infrastructure.Persistence;
@@ -21,7 +18,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
     {
         var row = await context.ProviderTransactions.AsNoTracking()
             .SingleOrDefaultAsync(t => t.Id == movementId, cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public async Task<ProviderTransaction?> LockIncomingMovementAsync(Guid movementId, CancellationToken cancellationToken)
@@ -30,7 +27,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""ProviderTransactions"" WHERE ""Id"" = {movementId} FOR NO KEY UPDATE")
             .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public async Task<ProviderTransaction?> FindMovementByExternalIdAsync(
@@ -42,42 +39,17 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             .SingleOrDefaultAsync(t =>
                 t.ProviderAccountId == providerAccountId
                 && t.ExternalTransactionId == externalTransactionId, cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
-    public async Task LockMovementIdentityAsync(
+    public Task LockMovementIdentityAsync(
         Guid providerAccountId,
         string externalTransactionId,
-        CancellationToken cancellationToken)
-    {
-        if (context.Database.CurrentTransaction is null)
-            throw new InvalidOperationException("Provider movement identity lock requires an ambient transaction.");
-
-        var connection = (NpgsqlConnection)context.Database.GetDbConnection();
-        await using var command = connection.CreateCommand();
-        command.Transaction = (NpgsqlTransaction)context.Database.CurrentTransaction.GetDbTransaction();
-        command.CommandText = "SELECT pg_advisory_xact_lock(hashtextextended(@identity, 0));";
-        command.Parameters.AddWithValue("identity", $"{providerAccountId:D}:{externalTransactionId}");
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
+        CancellationToken cancellationToken) =>
+        PaymentsPersistenceHelpers.LockMovementIdentityAsync(context, providerAccountId, externalTransactionId, cancellationToken);
 
     public async Task AddMovementAsync(ProviderTransaction movement, CancellationToken cancellationToken) =>
-        await context.ProviderTransactions.AddAsync(new ProviderTransactionDataModel
-        {
-            Id = movement.Id,
-            ProviderAccountId = movement.ProviderAccountId,
-            WebhookEventId = movement.WebhookEventId,
-            ExternalTransactionId = movement.ExternalTransactionId,
-            ExternalPaymentId = movement.ExternalPaymentId,
-            ExternalObjectId = movement.ExternalObjectId,
-            Type = movement.Type.ToString(),
-            Direction = movement.Direction.ToString(),
-            Amount = movement.Amount.Amount,
-            Currency = movement.Amount.Currency,
-            FeeAmount = movement.Fee.Amount,
-            OccurredAt = movement.OccurredAt,
-            RecordedAt = movement.RecordedAt
-        }, cancellationToken);
+        await context.ProviderTransactions.AddAsync(PaymentsPersistenceHelpers.ToDataModel(movement), cancellationToken);
 
     public async Task<bool> IsOutgoingMovementLinkedAsync(Guid movementId, CancellationToken cancellationToken)
     {
@@ -105,6 +77,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
     {
         var row = await context.PaymentReviewCases
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""PaymentReviewCases"" WHERE ""Id"" = {caseId} FOR NO KEY UPDATE")
+            .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
         return row is null ? null : ToDomain(row);
     }
@@ -151,47 +124,30 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             ResolvedAt = reviewCase.ResolvedAt
         }, cancellationToken);
 
-    public Task UpdateReviewCaseAsync(PaymentReviewCase reviewCase, CancellationToken cancellationToken)
+    public async Task UpdateReviewCaseAsync(PaymentReviewCase reviewCase, CancellationToken cancellationToken)
     {
-        var row = context.PaymentReviewCases.Local.SingleOrDefault(c => c.Id == reviewCase.Id);
-        if (row is null)
-        {
-            row = new PaymentReviewCaseDataModel { Id = reviewCase.Id };
-            context.PaymentReviewCases.Attach(row);
-        }
+        if (reviewCase.ExpectedPreviousStatus is not { } expectedPrev)
+            return;
 
-        if (reviewCase.ExpectedPreviousStatus is { } expectedPrev
-            && !string.IsNullOrEmpty(row.Status)
-            && !string.Equals(row.Status, expectedPrev.ToString(), StringComparison.Ordinal))
+        var expectedStatus = expectedPrev.ToString();
+        var nextStatus = reviewCase.Status.ToString();
+
+        var affected = await context.PaymentReviewCases
+            .Where(c => c.Id == reviewCase.Id && c.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(c => c.Status, nextStatus)
+                .SetProperty(c => c.ApprovedByUserId, reviewCase.ApprovedByUserId)
+                .SetProperty(c => c.Resolution, reviewCase.Resolution)
+                .SetProperty(c => c.ResolvedAt, reviewCase.ResolvedAt)
+                .SetProperty(c => c.ProviderTransactionId, reviewCase.ProviderTransactionId)
+                .SetProperty(c => c.ResolutionProviderTransactionId, reviewCase.ResolutionProviderTransactionId),
+                cancellationToken);
+
+        if (affected != 1)
         {
             throw new InvalidOperationException(
-                $"Expected PaymentReviewCase {reviewCase.Id} status '{expectedPrev}' but found '{row.Status}'.");
+                $"PaymentReviewCase {reviewCase.Id} transition from '{expectedStatus}' to '{nextStatus}' affected {affected} rows.");
         }
-
-        var entry = context.Entry(row);
-        row.Status = reviewCase.Status.ToString();
-        row.ApprovedByUserId = reviewCase.ApprovedByUserId;
-        row.Resolution = reviewCase.Resolution;
-        row.ResolvedAt = reviewCase.ResolvedAt;
-
-        entry.Property(c => c.Status).IsModified = true;
-        entry.Property(c => c.ApprovedByUserId).IsModified = true;
-        entry.Property(c => c.Resolution).IsModified = true;
-        entry.Property(c => c.ResolvedAt).IsModified = true;
-
-        if (row.ProviderTransactionId != reviewCase.ProviderTransactionId)
-        {
-            row.ProviderTransactionId = reviewCase.ProviderTransactionId;
-            entry.Property(c => c.ProviderTransactionId).IsModified = true;
-        }
-
-        if (row.ResolutionProviderTransactionId != reviewCase.ResolutionProviderTransactionId)
-        {
-            row.ResolutionProviderTransactionId = reviewCase.ResolutionProviderTransactionId;
-            entry.Property(c => c.ResolutionProviderTransactionId).IsModified = true;
-        }
-
-        return Task.CompletedTask;
     }
 
     public async Task<UnappliedBalanceSnapshot> GetUnappliedBalanceSnapshotAsync(
@@ -242,15 +198,16 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
     {
         var row = await context.CheckoutSessions.AsNoTracking()
             .SingleOrDefaultAsync(s => s.Id == sessionId, cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public async Task<CheckoutSession?> LockCheckoutSessionAsync(Guid sessionId, CancellationToken cancellationToken)
     {
         var row = await context.CheckoutSessions
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""CheckoutSessions"" WHERE ""Id"" = {sessionId} FOR NO KEY UPDATE")
+            .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public async Task<CheckoutSession?> LockPendingSessionForUserProductAsync(
@@ -260,8 +217,9 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
     {
         var row = await context.CheckoutSessions
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""CheckoutSessions"" WHERE ""UserId"" = {userId} AND ""ProductId"" = {productId} AND ""Status"" = 'Pending' FOR NO KEY UPDATE")
+            .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public Task<Guid?> FindSessionTenantByExternalCheckoutAsync(
@@ -290,23 +248,8 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             ExpiredAt = session.ExpiredAt
         }, cancellationToken);
 
-    public Task UpdateCheckoutSessionAsync(CheckoutSession session, CancellationToken cancellationToken)
-    {
-        var row = context.CheckoutSessions.Local.SingleOrDefault(candidate => candidate.Id == session.Id);
-        if (row is null)
-        {
-            row = new CheckoutRow { Id = session.Id };
-            context.CheckoutSessions.Attach(row);
-        }
-
-        row.Status = session.Status.ToString();
-        row.CompletedAt = session.CompletedAt;
-        row.ExpiredAt = session.ExpiredAt;
-        context.Entry(row).Property(candidate => candidate.Status).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.CompletedAt).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.ExpiredAt).IsModified = true;
-        return Task.CompletedTask;
-    }
+    public Task UpdateCheckoutSessionAsync(CheckoutSession session, CancellationToken cancellationToken) =>
+        PaymentsPersistenceHelpers.UpdateCheckoutSessionTripwiredAsync(context, session, cancellationToken);
 
     public async Task<RouteAccountSnapshot?> GetRouteSnapshotAsync(Guid routeId, CancellationToken cancellationToken)
     {
@@ -354,14 +297,23 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
     public async Task<Purchase?> GetPurchaseByIdAsync(Guid purchaseId, CancellationToken cancellationToken)
     {
         var row = await context.Purchases.AsNoTracking().SingleOrDefaultAsync(p => p.Id == purchaseId, cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
+    }
+
+    public async Task<Purchase?> LockPurchaseAsync(Guid purchaseId, CancellationToken cancellationToken)
+    {
+        var row = await context.Purchases
+            .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""Purchases"" WHERE ""Id"" = {purchaseId} FOR NO KEY UPDATE")
+            .AsNoTracking()
+            .SingleOrDefaultAsync(cancellationToken);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public async Task<Purchase?> FindPurchaseByMovementAsync(Guid movementId, CancellationToken cancellationToken)
     {
         var row = await context.Purchases.AsNoTracking()
             .SingleOrDefaultAsync(p => p.ProviderTransactionId == movementId, cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
     public Task<Guid?> FindLedgerEntryIdByReviewCaseAsync(Guid reviewCaseId, CancellationToken cancellationToken) =>
@@ -371,29 +323,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             .FirstOrDefaultAsync(cancellationToken);
 
     public async Task AddPurchaseAsync(Purchase purchase, CancellationToken cancellationToken) =>
-        await context.Purchases.AddAsync(new PurchaseDataModel
-        {
-            Id = purchase.Id,
-            TenantId = purchase.TenantId,
-            UserId = purchase.UserId,
-            ProductId = purchase.ProductId,
-            PriceId = purchase.PriceId,
-            CheckoutSessionId = purchase.CheckoutSessionId,
-            ProviderAccountId = purchase.ProviderAccountId,
-            ProviderTransactionId = purchase.ProviderTransactionId,
-            ItemTitle = purchase.ItemTitle,
-            PresentmentAmount = purchase.PresentmentAmount.Amount,
-            PresentmentCurrency = purchase.PresentmentAmount.Currency,
-            SettlementAmount = purchase.SettlementAmount.Amount,
-            SettlementCurrency = purchase.SettlementAmount.Currency,
-            FxRate = purchase.FxRate,
-            ProviderFee = purchase.ProviderFee.Amount,
-            CommissionShare = purchase.CommissionShare,
-            ExternalPaymentId = purchase.ExternalPaymentId,
-            Status = purchase.Status.ToString(),
-            PaidAt = purchase.PaidAt,
-            RefundedAt = purchase.RefundedAt
-        }, cancellationToken);
+        await context.Purchases.AddAsync(PaymentsPersistenceHelpers.ToDataModel(purchase), cancellationToken);
 
     public Task EnsureAcademyPayableAccountAsync(
         Guid tenantId,
@@ -401,15 +331,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
         string currency,
         DateTime now,
         CancellationToken cancellationToken) =>
-        context.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO "Payments"."LedgerAccounts"
-                ("Id", "Name", "Role", "Type", "Currency", "TenantId", "ProviderAccountId", "IsActive", "CreatedAt")
-            VALUES
-                ({Guid.CreateVersion7()}, 'Academy Payable', 'AcademyPayable', 'Liability', {currency}, {tenantId}, {providerAccountId}, true, {now})
-            ON CONFLICT ("TenantId", "ProviderAccountId", "Currency")
-                WHERE "Role" = 'AcademyPayable'
-            DO NOTHING;
-            """, cancellationToken);
+        PaymentsPersistenceHelpers.EnsureAcademyPayableAccountAsync(context, tenantId, providerAccountId, currency, now, cancellationToken);
 
     public async Task<IReadOnlyDictionary<LedgerAccountRole, Guid>> GetApplyUnappliedAccountsAsync(
         Guid tenantId,
@@ -444,27 +366,14 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
         return rows.ToDictionary(r => Enum.Parse<LedgerAccountRole>(r.Role), r => r.Id);
     }
 
-    public async Task<Guid> AddAuditAsync(
+    public Task<Guid> AddAuditAsync(
         Guid? tenantId,
         Guid aggregateId,
         string action,
         string payloadJson,
         DateTime occurredAt,
-        CancellationToken cancellationToken)
-    {
-        var auditId = Guid.NewGuid();
-        await context.PaymentsAuditLogs.AddAsync(new PaymentsAuditLogDataModel
-        {
-            Id = auditId,
-            EventId = Guid.NewGuid(),
-            TenantId = tenantId,
-            AggregateId = aggregateId,
-            Action = action,
-            Payload = payloadJson,
-            OccurredAt = occurredAt
-        }, cancellationToken);
-        return auditId;
-    }
+        CancellationToken cancellationToken) =>
+        PaymentsPersistenceHelpers.AddAuditAsync(context, tenantId, aggregateId, action, payloadJson, occurredAt, cancellationToken);
 
     public Task FlushPendingRowsAsync(CancellationToken cancellationToken) =>
         context.SaveChangesAsync(cancellationToken);
@@ -477,167 +386,112 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
         int pageSize,
         CancellationToken cancellationToken)
     {
-        var baseTxQuery = context.ProviderTransactions.AsNoTracking()
-            .Include(t => t.ProviderAccount)
-            .Where(t => context.LedgerEntries.Any(e => e.ProviderTransactionId == t.Id && e.Type == "UnappliedReceipt"));
-
-        if (providerAccountId is { } pid)
-            baseTxQuery = baseTxQuery.Where(t => t.ProviderAccountId == pid);
-
-        var candidateMovements = await baseTxQuery
-            .OrderByDescending(t => t.OccurredAt)
-            .ThenByDescending(t => t.Id)
-            .ToListAsync(cancellationToken);
-
-        if (candidateMovements.Count == 0)
-            return new UnappliedTransactionsPage([], 0, page, pageSize);
-
-        var txIds = candidateMovements.Select(t => t.Id).ToArray();
-
-        var creditedByTx = (await context.LedgerLines.AsNoTracking()
+        var filtered =
+            from t in context.ProviderTransactions.AsNoTracking()
+            where context.LedgerEntries.Any(e => e.ProviderTransactionId == t.Id && e.Type == "UnappliedReceipt")
+                && (providerAccountId == null || t.ProviderAccountId == providerAccountId.Value)
+            let original = context.LedgerLines
                 .Where(l => l.Direction == "Credit"
                     && l.Account.Role == "UnappliedFunds"
                     && l.Entry.Type == "UnappliedReceipt"
-                    && l.Entry.ProviderTransactionId != null
-                    && txIds.Contains(l.Entry.ProviderTransactionId.Value))
-                .GroupBy(l => l.Entry.ProviderTransactionId!.Value)
-                .Select(g => new { TxId = g.Key, Total = g.Sum(x => x.Amount) })
-                .ToListAsync(cancellationToken))
-            .ToDictionary(x => x.TxId, x => x.Total);
-
-        var appliedByTx = (await context.LedgerLines.AsNoTracking()
+                    && l.Entry.ProviderTransactionId == t.Id)
+                .Select(l => (decimal?)l.Amount)
+                .Sum() ?? t.Amount
+            let applied = context.LedgerLines
                 .Where(l => l.Direction == "Debit"
                     && l.Account.Role == "UnappliedFunds"
                     && l.Entry.Type == "ApplyUnappliedFunds"
-                    && l.Entry.ProviderTransactionId != null
-                    && txIds.Contains(l.Entry.ProviderTransactionId.Value))
-                .GroupBy(l => l.Entry.ProviderTransactionId!.Value)
-                .Select(g => new { TxId = g.Key, Total = g.Sum(x => x.Amount) })
-                .ToListAsync(cancellationToken))
-            .ToDictionary(x => x.TxId, x => x.Total);
-
-        var casesForTxs = await context.PaymentReviewCases.AsNoTracking()
-            .Where(c => c.ProviderTransactionId != null && txIds.Contains(c.ProviderTransactionId.Value))
-            .Select(c => new
-            {
-                c.Id,
-                IncomingTxId = c.ProviderTransactionId!.Value,
-                c.Status,
-                c.Amount,
-                c.TenantId,
-                c.CheckoutSessionId
-            })
-            .ToListAsync(cancellationToken);
-
-        var caseIdToIncomingTx = casesForTxs.ToDictionary(c => c.Id, c => c.IncomingTxId);
-        var allCaseIds = caseIdToIncomingTx.Keys.ToArray();
-
-        var returnedLines = allCaseIds.Length == 0
-            ? []
-            : await context.LedgerLines.AsNoTracking()
+                    && l.Entry.ProviderTransactionId == t.Id)
+                .Select(l => (decimal?)l.Amount)
+                .Sum() ?? 0m
+            let returned = context.LedgerLines
                 .Where(l => l.Direction == "Debit"
                     && l.Account.Role == "UnappliedFunds"
                     && l.Entry.Type == "ReturnUnappliedFunds"
                     && l.Entry.PaymentReviewCaseId != null
-                    && allCaseIds.Contains(l.Entry.PaymentReviewCaseId.Value))
-                .Select(l => new { CaseId = l.Entry.PaymentReviewCaseId!.Value, l.Amount })
-                .ToListAsync(cancellationToken);
-
-        var returnedByTx = returnedLines
-            .GroupBy(x => caseIdToIncomingTx[x.CaseId])
-            .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
-
-        var approvedByTx = casesForTxs
-            .Where(c => c.Status == "Approved")
-            .GroupBy(c => c.IncomingTxId)
-            .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount));
-
-        var externalIds = candidateMovements
-            .Where(t => !string.IsNullOrWhiteSpace(t.ExternalPaymentId))
-            .Select(t => t.ExternalPaymentId!)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-
-        var sessionsByProviderAndExternal = externalIds.Length == 0
-            ? new Dictionary<(Guid ProviderAccountId, string ExternalCheckoutId), (Guid SessionId, Guid TenantId)>()
-            : (await context.CheckoutSessions.AsNoTracking()
-                    .Where(s => s.ExternalCheckoutId != null && externalIds.Contains(s.ExternalCheckoutId))
-                    .Select(s => new
-                    {
-                        s.Id,
-                        s.TenantId,
-                        s.ProviderCurrencyRoute.ProviderAccountId,
-                        ExternalCheckoutId = s.ExternalCheckoutId!
-                    })
-                    .ToListAsync(cancellationToken))
-                .GroupBy(s => (s.ProviderAccountId, s.ExternalCheckoutId))
-                .ToDictionary(g => g.Key, g => (SessionId: g.First().Id, TenantId: g.First().TenantId));
-
-        var findingsByTx = (await context.ReconciliationFindings.AsNoTracking()
-                .Where(f => f.AggregateId != null && txIds.Contains(f.AggregateId.Value))
-                .Select(f => new { TxId = f.AggregateId!.Value, f.Kind })
-                .ToListAsync(cancellationToken))
-            .GroupBy(f => f.TxId)
-            .ToDictionary(g => g.Key, g => g.First().Kind);
-
-        var summaries = new List<UnappliedTransactionSummary>();
-        foreach (var tx in candidateMovements)
-        {
-            var original = creditedByTx.GetValueOrDefault(tx.Id, tx.Amount);
-            var applied = appliedByTx.GetValueOrDefault(tx.Id, 0m);
-            var returned = returnedByTx.GetValueOrDefault(tx.Id, 0m);
-            var remaining = original - applied - returned;
-            var approved = approvedByTx.GetValueOrDefault(tx.Id, 0m);
-
-            if (onlyWithRemainingBalance && remaining <= 0m)
-                continue;
-
-            Guid? linkedSessionId = null;
-            Guid? attributableTenantId = null;
-            if (!string.IsNullOrWhiteSpace(tx.ExternalPaymentId)
-                && sessionsByProviderAndExternal.TryGetValue((tx.ProviderAccountId, tx.ExternalPaymentId), out var sessionInfo))
+                    && context.PaymentReviewCases
+                        .Where(c => c.ProviderTransactionId == t.Id)
+                        .Select(c => c.Id)
+                        .Contains(l.Entry.PaymentReviewCaseId.Value))
+                .Select(l => (decimal?)l.Amount)
+                .Sum() ?? 0m
+            let sessionIdFromCheckout = context.CheckoutSessions
+                .Where(s => t.ExternalPaymentId != null
+                    && t.ExternalPaymentId != ""
+                    && s.ExternalCheckoutId == t.ExternalPaymentId
+                    && s.ProviderCurrencyRoute.ProviderAccountId == t.ProviderAccountId)
+                .Select(s => (Guid?)s.Id)
+                .FirstOrDefault()
+            let tenantIdFromCheckout = context.CheckoutSessions
+                .Where(s => t.ExternalPaymentId != null
+                    && t.ExternalPaymentId != ""
+                    && s.ExternalCheckoutId == t.ExternalPaymentId
+                    && s.ProviderCurrencyRoute.ProviderAccountId == t.ProviderAccountId)
+                .Select(s => (Guid?)s.TenantId)
+                .FirstOrDefault()
+            let sessionIdFromCase = context.PaymentReviewCases
+                .Where(c => c.ProviderTransactionId == t.Id && c.TenantId != null)
+                .Select(c => c.CheckoutSessionId)
+                .FirstOrDefault()
+            let tenantIdFromCase = context.PaymentReviewCases
+                .Where(c => c.ProviderTransactionId == t.Id && c.TenantId != null)
+                .Select(c => c.TenantId)
+                .FirstOrDefault()
+            let linkedSessionId = sessionIdFromCheckout ?? sessionIdFromCase
+            let attributableTenantId = tenantIdFromCheckout ?? tenantIdFromCase
+            let remaining = original - applied - returned
+            where (!onlyWithRemainingBalance || remaining > 0m)
+                && (tenantId == null || attributableTenantId == tenantId.Value)
+            select new
             {
-                linkedSessionId = sessionInfo.SessionId;
-                attributableTenantId = sessionInfo.TenantId;
-            }
-            else
-            {
-                var caseAttribution = casesForTxs.FirstOrDefault(c => c.IncomingTxId == tx.Id && c.TenantId.HasValue);
-                if (caseAttribution is not null)
-                {
-                    attributableTenantId = caseAttribution.TenantId;
-                    linkedSessionId = caseAttribution.CheckoutSessionId;
-                }
-            }
+                t.Id,
+                t.ProviderAccountId,
+                ProviderName = t.ProviderAccount.ProviderName,
+                t.ExternalTransactionId,
+                t.ExternalPaymentId,
+                t.ExternalObjectId,
+                t.Type,
+                t.Direction,
+                OriginalAmount = original,
+                RemainingUnappliedAmount = remaining,
+                t.Currency,
+                t.OccurredAt,
+                t.RecordedAt,
+                LinkedSessionId = linkedSessionId,
+                AttributableTenantId = attributableTenantId,
+            };
 
-            if (tenantId is { } requiredTenant && attributableTenantId != requiredTenant)
-                continue;
-
-            summaries.Add(new UnappliedTransactionSummary(
-                tx.Id,
-                tx.ProviderAccountId,
-                tx.ProviderAccount.ProviderName,
-                tx.ExternalTransactionId,
-                tx.ExternalPaymentId,
-                tx.ExternalObjectId,
-                tx.Type,
-                tx.Direction,
-                original,
-                remaining,
-                approved,
-                tx.Currency,
-                tx.OccurredAt,
-                tx.RecordedAt,
-                linkedSessionId,
-                attributableTenantId,
-                findingsByTx.GetValueOrDefault(tx.Id)));
-        }
-
-        var total = summaries.Count;
-        var items = summaries
+        var total = await filtered.CountAsync(cancellationToken);
+        var items = await filtered
+            .OrderByDescending(x => x.OccurredAt)
+            .ThenByDescending(x => x.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .ToArray();
+            .Select(x => new UnappliedTransactionSummary(
+                x.Id,
+                x.ProviderAccountId,
+                x.ProviderName,
+                x.ExternalTransactionId,
+                x.ExternalPaymentId,
+                x.ExternalObjectId,
+                x.Type,
+                x.Direction,
+                x.OriginalAmount,
+                x.RemainingUnappliedAmount,
+                context.PaymentReviewCases
+                    .Where(c => c.ProviderTransactionId == x.Id && c.Status == "Approved")
+                    .Select(c => (decimal?)c.Amount)
+                    .Sum() ?? 0m,
+                x.Currency,
+                x.OccurredAt,
+                x.RecordedAt,
+                x.LinkedSessionId,
+                x.AttributableTenantId,
+                context.ReconciliationFindings
+                    .Where(f => f.AggregateId == x.Id)
+                    .Select(f => f.Kind)
+                    .FirstOrDefault()))
+            .ToListAsync(cancellationToken);
 
         return new UnappliedTransactionsPage(items, total, page, pageSize);
     }
@@ -721,7 +575,7 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             row.ResolutionProviderTransactionId,
             Money.Create(row.Amount, row.Currency).Value,
             row.SourceAccountId,
-            row.DestinationSnapshot is null ? null : row.DestinationSnapshot,
+            row.DestinationSnapshot,
             row.ReasonCode,
             row.RevokeAccess,
             Enum.Parse<PaymentReviewCaseType>(row.Type),
@@ -733,54 +587,4 @@ public sealed class FinanceReviewStore(AppDbContext context) : IFinanceReviewSto
             row.Resolution,
             row.CreatedAt,
             row.ResolvedAt);
-
-    private static ProviderTransaction ToDomain(ProviderTransactionDataModel row) =>
-        ProviderTransaction.Record(
-            row.Id,
-            row.ProviderAccountId,
-            row.WebhookEventId,
-            row.ExternalTransactionId,
-            row.ExternalPaymentId,
-            row.ExternalObjectId,
-            Enum.Parse<ProviderTransactionType>(row.Type),
-            Enum.Parse<ProviderTransactionDirection>(row.Direction),
-            Money.Create(row.Amount, row.Currency).Value,
-            Money.Create(row.FeeAmount, row.Currency, allowZero: true).Value,
-            row.OccurredAt,
-            row.RecordedAt).Value;
-
-    private static CheckoutSession ToDomain(CheckoutRow row) =>
-        CheckoutSession.Reconstitute(
-            row.Id,
-            row.TenantId,
-            row.UserId,
-            row.ProductId,
-            row.PriceId,
-            row.ProviderCurrencyRouteId,
-            Enum.Parse<CheckoutSessionStatus>(row.Status),
-            row.ExternalCheckoutId,
-            row.CreatedAt,
-            row.CompletedAt,
-            row.ExpiredAt);
-
-    private static Purchase ToDomain(PurchaseDataModel row) =>
-        Purchase.Reconstitute(
-            row.Id,
-            row.TenantId,
-            row.UserId,
-            row.ProductId,
-            row.PriceId,
-            row.CheckoutSessionId,
-            row.ProviderAccountId,
-            row.ProviderTransactionId,
-            row.ItemTitle,
-            Money.Create(row.PresentmentAmount, row.PresentmentCurrency).Value,
-            Money.Create(row.SettlementAmount, row.SettlementCurrency).Value,
-            row.FxRate,
-            Money.Create(row.ProviderFee, row.SettlementCurrency, allowZero: true).Value,
-            row.CommissionShare,
-            row.ExternalPaymentId,
-            Enum.Parse<PurchaseStatus>(row.Status),
-            row.PaidAt,
-            row.RefundedAt);
 }

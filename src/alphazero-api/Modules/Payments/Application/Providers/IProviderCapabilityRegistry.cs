@@ -7,10 +7,31 @@ using ErrorOr;
 
 namespace AlphaZero.Modules.Payments.Application.Providers;
 
+public enum ProviderAccountHealthAction
+{
+    None,
+    AutoDegrade,
+    TryRecover
+}
+
+public sealed record ObservedProviderBalance(
+    string Currency,
+    decimal Available,
+    decimal Blocked);
+
 public sealed record ProviderReconciliationOutcome(
     ReconciliationRunStatus Status,
-    string? CountsJson,
-    IReadOnlyList<NewReconciliationFinding> Findings);
+    IReadOnlyList<NewReconciliationFinding> Findings,
+    IReadOnlyList<NormalizedWebhookAction> DiscoveredActions,
+    IReadOnlyList<Guid> StaleExpiredSessionIds,
+    ProviderAccountHealthAction HealthAction,
+    DateTime? SyncedUntilUtc = null,
+    IReadOnlyList<ObservedProviderBalance>? ObservedBalances = null,
+    int TransactionsChecked = 0,
+    int StaleInvoicesChecked = 0,
+    bool AccountHealthy = true,
+    bool BalancesChecked = false,
+    bool RateLimited = false);
 
 public interface IProviderReconciler
 {

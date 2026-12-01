@@ -4,6 +4,7 @@ using System.Text.Json;
 using AlphaZero.Modules.Payments.Application;
 using AlphaZero.Modules.Payments.Application.Purchases;
 using AlphaZero.Modules.Payments.Application.Reconciliation;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Infrastructure.Providers.ShamCash;
 using AlphaZero.Modules.Payments.IntegrationEvents;
 using FluentAssertions;
@@ -225,7 +226,8 @@ public sealed class ShamCashReconciliationAndHealthTests
         failRun.StatusCode.Should().Be(HttpStatusCode.OK);
         var runs = await failRun.Content.ReadFromJsonAsync<List<ReconciliationRunDto>>();
         runs.Should().ContainSingle();
-        runs![0].FindingsCount.Should().BeGreaterThanOrEqualTo(1);
+        runs![0].Status.Should().Be("Failed");
+        runs[0].FindingsCount.Should().BeGreaterThanOrEqualTo(1);
 
         (await GetAccountStatusAsync(env.ProviderAccountId)).Should().Be("Degraded");
 
@@ -581,6 +583,48 @@ public sealed class ShamCashReconciliationAndHealthTests
         (await CountProviderTransactionsAsync(env.ProviderAccountId, missedTxnId.ToString())).Should().Be(1);
     }
 
+    [Fact]
+    public async Task Failed_ledger_vs_provider_run_records_failed_status_and_does_not_advance_synced_until()
+    {
+        var env = await ProvisionAcademyAndRoutesAsync("USD", 25m);
+
+        _factory.WireMock
+            .Given(Request.Create().WithPath("/v1/transactions").UsingGet())
+            .RespondWith(JsonResponse(401, new
+            {
+                status = "error",
+                code = "SHAMCASH_SESSION_EXPIRED",
+                message = "Wallet session expired"
+            }));
+
+        _factory.WireMock
+            .Given(Request.Create().WithPath($"/v1/accounts/{env.ExternalAccountId}").UsingGet())
+            .RespondWith(JsonResponse(401, new
+            {
+                status = "error",
+                code = "SHAMCASH_SESSION_EXPIRED",
+                message = "Wallet session expired"
+            }));
+
+        var staffClient = CreateStaffClient(env.TenantId);
+        var runResp = await staffClient.PostAsJsonAsync("/payments/reconciliation/run", new
+        {
+            providerAccountId = env.ProviderAccountId,
+            kind = "LedgerVsProvider"
+        });
+        runResp.StatusCode.Should().Be(HttpStatusCode.OK);
+        var runs = await runResp.Content.ReadFromJsonAsync<List<ReconciliationRunDto>>();
+        runs.Should().ContainSingle();
+        runs![0].Status.Should().Be("Failed");
+        runs[0].CountsJson.Should().NotContain("syncedUntil");
+        runs[0].FindingsCount.Should().BeGreaterThanOrEqualTo(1);
+
+        var persistedStatus = await ScalarStringAsync(
+            "SELECT \"Status\" FROM \"Payments\".\"ReconciliationRuns\" WHERE \"Id\" = @id;",
+            ("id", runs[0].Id));
+        persistedStatus.Should().Be("Failed");
+    }
+
     private sealed record TestEnv(
         Guid TenantId,
         Guid ProviderAccountId,
@@ -679,7 +723,7 @@ public sealed class ShamCashReconciliationAndHealthTests
     private async Task SeedConfirmedPurchaseAsync(TestEnv env, decimal amount, string currency)
     {
         var sessionId = Guid.NewGuid();
-        var now = DateTime.UtcNow;
+        var now = PaymentTimestamps.NormalizeUtc(DateTime.UtcNow);
         var extCheckout = $"inv_seed_{Guid.NewGuid():N}";
         await InsertPendingSessionAsync(sessionId, env, extCheckout, now.AddMinutes(-5));
 

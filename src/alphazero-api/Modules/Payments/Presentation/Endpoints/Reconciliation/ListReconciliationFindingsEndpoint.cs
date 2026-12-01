@@ -1,9 +1,7 @@
 using AlphaZero.Modules.Payments.Application.Reconciliation;
-using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -31,24 +29,11 @@ public sealed class ListReconciliationFindingsEndpoint(PaymentsModule module)
 
     public override async Task HandleAsync(ListReconciliationFindingsRequest req, CancellationToken ct)
     {
-        ReconciliationFindingSeverity? parsedSeverity = null;
-        if (!string.IsNullOrWhiteSpace(req.Severity))
-        {
-            if (!Enum.TryParse<ReconciliationFindingSeverity>(req.Severity, ignoreCase: true, out var severity))
-            {
-                await this.SendErrorResponseAsync(
-                    [Error.Validation("Reconciliation.Severity", "Unsupported finding severity.")], ct);
-                return;
-            }
-
-            parsedSeverity = severity;
-        }
-
         var result = await module.Send(
             new ListReconciliationFindings(
                 req.RunId,
                 req.ProviderAccountId,
-                parsedSeverity,
+                req.Severity,
                 req.UnresolvedOnly,
                 req.Page,
                 req.PageSize), ct);

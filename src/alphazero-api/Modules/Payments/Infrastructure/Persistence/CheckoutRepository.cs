@@ -45,7 +45,7 @@ public sealed class CheckoutRepository(AppDbContext context) : ICheckoutReposito
             var routes = row.ProviderCurrencyRoutes.Select(route => ProviderCurrencyRoute.Create(route.Id, route.ProviderAccountId,
                 route.IntegrationCurrency, route.SettlementCurrency, Enum.Parse<PresentmentMode>(route.PresentmentMode),
                 route.IsEnabled, route.ShortHoldDays, route.ReserveRate, route.DisputeHoldDays,
-                route.RequiresDailyReconciliation, adapterSupportsRoute: true).Value);
+                route.RequiresDailyReconciliation, adapterSupportsRoute: true, provider).Value);
             return ProviderConfiguration.Reconstitute(row.Id, provider, Enum.Parse<ProviderEnvironment>(row.Environment),
                 row.ExternalAccountId, Enum.Parse<ProviderAccountStatus>(row.Status), row.CredentialSecretName,
                 row.WebhookSecretName, routes, row.CreatedAt, row.UpdatedAt);

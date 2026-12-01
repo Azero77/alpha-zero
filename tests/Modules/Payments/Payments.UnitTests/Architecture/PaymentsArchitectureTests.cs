@@ -39,7 +39,6 @@ public class PaymentsArchitectureTests
         "ApplyNormalizedProviderActions",
         "MarkWebhookOutcome",
         "PersistPurchaseCapture",
-        "PersistOpenPaymentReview",
         "PersistApplyUnappliedFunds"
     ];
 
@@ -47,6 +46,7 @@ public class PaymentsArchitectureTests
     [
         "CheckoutEligibilityPolicy",
         "RefundabilityPolicy",
+        "UnappliedFundsPolicy",
         "LedgerPostingFactory",
         "ShamCashHealthEvaluator"
     ];
@@ -191,6 +191,75 @@ public class PaymentsArchitectureTests
 
         workerAndConsumerResult.IsSuccessful.Should().BeTrue(
             $"Workers and consumers must not invoke internal phase commands or Domain services directly. Failing: {FormatFailingTypes(workerAndConsumerResult)}");
+
+        // 3. Infrastructure adapters, stores, and ledger writers must not inject MediatR or call internal phase commands
+        var adapterAndStoreTypes = Types.InAssembly(InfrastructureAssembly)
+            .That()
+            .ResideInNamespaceStartingWith("AlphaZero.Modules.Payments.Infrastructure.Providers")
+            .Or()
+            .ResideInNamespaceStartingWith("AlphaZero.Modules.Payments.Infrastructure.Persistence")
+            .Or()
+            .ResideInNamespaceStartingWith("AlphaZero.Modules.Payments.Infrastructure.Ledger")
+            .And()
+            .DoNotHaveNameEndingWith("Worker");
+
+        var mediatrInInfraResult = adapterAndStoreTypes
+            .ShouldNot()
+            .HaveDependencyOn("MediatR")
+            .GetResult();
+
+        mediatrInInfraResult.IsSuccessful.Should().BeTrue(
+            $"Infrastructure adapters, stores, and ledger writers must not inject ISender/IMediator. Failing: {FormatFailingTypes(mediatrInInfraResult)}");
+
+        var internalPhaseNames = InternalPhaseCommands
+            .Select(name => ApplicationAssembly.GetTypes().FirstOrDefault(t => t.Name == name))
+            .Where(t => t is not null)
+            .Select(t => t!.FullName!)
+            .ToArray();
+
+        var internalPhaseInInfraResult = adapterAndStoreTypes
+            .ShouldNot()
+            .HaveDependencyOnAny(internalPhaseNames)
+            .GetResult();
+
+        internalPhaseInInfraResult.IsSuccessful.Should().BeTrue(
+            $"Infrastructure adapters, stores, and ledger writers must not reference internal phase commands. Failing: {FormatFailingTypes(internalPhaseInInfraResult)}");
+
+        var financialPolicies = new[]
+        {
+            "CheckoutEligibilityPolicy",
+            "RefundabilityPolicy",
+            "UnappliedFundsPolicy",
+            "LedgerPostingFactory"
+        }
+        .Select(name => DomainAssembly.GetTypes().FirstOrDefault(t => t.Name == name))
+        .Where(t => t is not null)
+        .Select(t => t!.FullName!)
+        .ToArray();
+
+        var policyInInfraResult = adapterAndStoreTypes
+            .ShouldNot()
+            .HaveDependencyOnAny(financialPolicies)
+            .GetResult();
+
+        policyInInfraResult.IsSuccessful.Should().BeTrue(
+            $"Infrastructure adapters, stores, and ledger writers must not call financial Domain policies directly. Failing: {FormatFailingTypes(policyInInfraResult)}");
+    }
+
+    [Fact]
+    public void Payments_Presentation_must_not_depend_on_Payments_Domain()
+    {
+        var presentationTypes = Types.InAssembly(PresentationAssembly)
+            .That()
+            .DoNotHaveNameStartingWith("<");
+
+        var domainDependencyResult = presentationTypes
+            .ShouldNot()
+            .HaveDependencyOn("AlphaZero.Modules.Payments.Domain")
+            .GetResult();
+
+        domainDependencyResult.IsSuccessful.Should().BeTrue(
+            $"Payments.Presentation must not reference Payments.Domain directly; use Application DTOs instead. Failing: {FormatFailingTypes(domainDependencyResult)}");
     }
 
     [Fact]

@@ -35,6 +35,23 @@ public sealed class FinancialKernelTests
         account.Routes.Single().IsEnabled.Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(1, 0, 0)]
+    [InlineData(0, 0.05, 0)]
+    [InlineData(0, 0, 7)]
+    public void ShamCash_route_rejects_nonzero_holds_or_reserve_rate(short shortHoldDays, decimal reserveRate, short disputeHoldDays)
+    {
+        var shamCash = ProviderName.Create("sham-cash").Value;
+        var account = ProviderConfiguration.ConfigureAccount(Guid.NewGuid(), shamCash,
+            ProviderEnvironment.Test, "acct_sc", ProviderAccountStatus.Active, "vault/sc-key", "vault/sc-hook", DateTime.UtcNow).Value;
+
+        var configureResult = account.ConfigureCurrencyRoute(Guid.NewGuid(), "SYP", "SYP", PresentmentMode.Exact, true,
+            shortHoldDays, reserveRate, disputeHoldDays, true, adapterSupportsRoute: true, DateTime.UtcNow);
+
+        configureResult.IsError.Should().BeTrue();
+        configureResult.FirstError.Type.Should().Be(ErrorType.Validation);
+    }
+
     [Fact]
     public void Eligibility_requires_source_price_opt_in_route_and_no_active_access()
     {
@@ -374,5 +391,44 @@ public sealed class FinancialKernelTests
             Guid.NewGuid(), tenantId, session.UserId, session.ProductId, session.PriceId, session.Id,
             providerAccountId, movement, "Course Plan", Money.Create(125m, "USD").Value,
             Money.Create(125m, "USD").Value, null, 0.25m, now).IsError.Should().BeTrue();
+    }
+
+    [Fact]
+    public void Unapplied_funds_policy_computes_remaining_and_enforces_reservation_cap()
+    {
+        UnappliedFundsPolicy.RemainingUnapplied(100m, 30m).Should().Be(70m);
+        UnappliedFundsPolicy.CanReserve(100m, 30m, 70m).Should().BeTrue();
+        UnappliedFundsPolicy.CanReserve(100m, 30m, 70.01m).Should().BeFalse();
+        UnappliedFundsPolicy.CanReserve(100m, 30m, 0m).Should().BeFalse();
+
+        var ok = UnappliedFundsPolicy.Evaluate(100m, 30m, 70m);
+        ok.IsError.Should().BeFalse();
+        ok.Value.RemainingUnapplied.Should().Be(70m);
+
+        var exceeded = UnappliedFundsPolicy.Evaluate(100m, 30m, 71m);
+        exceeded.IsError.Should().BeTrue();
+        exceeded.FirstError.Code.Should().Be("PaymentReview.InsufficientUnappliedBalance");
+    }
+
+    [Fact]
+    public void ProviderTransaction_and_LedgerPosting_truncate_sub_microsecond_ticks_to_utc()
+    {
+        var unaligned = new DateTime(new DateTime(2026, 11, 30, 12, 0, 0, DateTimeKind.Utc).Ticks + 9, DateTimeKind.Utc);
+        var money = Money.Create(50m, "USD").Value;
+        var zero = Money.Create(0m, "USD", allowZero: true).Value;
+
+        var tx = ProviderTransaction.Record(
+            Guid.NewGuid(), Guid.NewGuid(), null, "tx-subus", null, null,
+            ProviderTransactionType.Capture, ProviderTransactionDirection.Incoming,
+            money, zero, unaligned, unaligned).Value;
+
+        var posting = LedgerPostingFactory.UnappliedReceipt(
+            Guid.NewGuid(), tx.ProviderAccountId, tx.Id, money,
+            Guid.NewGuid(), Guid.NewGuid(), unaligned, "Unaligned timestamp").Value;
+
+        (tx.OccurredAt.Ticks % TimeSpan.TicksPerMicrosecond).Should().Be(0);
+        (tx.RecordedAt.Ticks % TimeSpan.TicksPerMicrosecond).Should().Be(0);
+        (posting.EffectiveAt!.Value.Ticks % TimeSpan.TicksPerMicrosecond).Should().Be(0);
+        tx.OccurredAt.Should().Be(posting.EffectiveAt.Value);
     }
 }

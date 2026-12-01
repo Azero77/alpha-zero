@@ -28,7 +28,12 @@ public sealed class PaymentSecretResolver(
         if (string.IsNullOrWhiteSpace(secretName))
             return Error.Validation("Payments.SecretNameInvalid", "Payment secret name is required.");
 
-        if (hostEnvironment.IsDevelopment())
+        var useConfiguration = configuration.GetValue<bool>("Payments:Secrets:UseConfiguration")
+            || hostEnvironment.IsDevelopment()
+            || hostEnvironment.IsEnvironment("Testing")
+            || hostEnvironment.IsEnvironment("Test");
+
+        if (useConfiguration)
         {
             var devValue = configuration[$"Payments:Secrets:{secretName}"];
             if (string.IsNullOrWhiteSpace(devValue))

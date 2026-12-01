@@ -10,7 +10,8 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
 {
     public async Task<AcademyPaymentSettings?> GetSettingsAsync(Guid tenantId, CancellationToken cancellationToken)
     {
-        var row = await context.AcademyPaymentSettings.SingleOrDefaultAsync(settings => settings.TenantId == tenantId, cancellationToken);
+        var row = await context.AcademyPaymentSettings.AsNoTracking()
+            .SingleOrDefaultAsync(settings => settings.TenantId == tenantId, cancellationToken);
         return row is null ? null : AcademyPaymentSettings.Reconstitute(row.Id, row.TenantId, row.OnlineSellingEnabled,
             row.CommissionShare, row.RefundWindowDays, row.UpdatedByUserId, row.CreatedAt, row.UpdatedAt);
     }
@@ -23,29 +24,28 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
             UpdatedByUserId = settings.UpdatedByUserId, CreatedAt = settings.CreatedAt, UpdatedAt = settings.UpdatedAt
         }, cancellationToken);
 
-    public Task UpdateSettingsAsync(AcademyPaymentSettings settings, CancellationToken cancellationToken)
+    public async Task UpdateSettingsAsync(AcademyPaymentSettings settings, CancellationToken cancellationToken)
     {
-        var row = context.AcademyPaymentSettings.Local.SingleOrDefault(candidate => candidate.Id == settings.Id);
-        if (row is null)
+        var affected = await context.AcademyPaymentSettings
+            .Where(candidate => candidate.Id == settings.Id)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(candidate => candidate.OnlineSellingEnabled, settings.OnlineSellingEnabled)
+                .SetProperty(candidate => candidate.CommissionShare, settings.CommissionShare)
+                .SetProperty(candidate => candidate.RefundWindowDays, settings.RefundWindowDays)
+                .SetProperty(candidate => candidate.UpdatedByUserId, settings.UpdatedByUserId)
+                .SetProperty(candidate => candidate.UpdatedAt, settings.UpdatedAt),
+                cancellationToken);
+
+        if (affected != 1)
         {
-            row = new AcademyPaymentSettingDataModel { Id = settings.Id };
-            context.AcademyPaymentSettings.Attach(row);
+            throw new InvalidOperationException(
+                $"AcademyPaymentSettings {settings.Id} update affected {affected} rows.");
         }
-        row.OnlineSellingEnabled = settings.OnlineSellingEnabled;
-        row.CommissionShare = settings.CommissionShare;
-        row.RefundWindowDays = settings.RefundWindowDays;
-        row.UpdatedByUserId = settings.UpdatedByUserId;
-        row.UpdatedAt = settings.UpdatedAt;
-        context.Entry(row).Property(candidate => candidate.OnlineSellingEnabled).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.CommissionShare).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.RefundWindowDays).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.UpdatedByUserId).IsModified = true;
-        context.Entry(row).Property(candidate => candidate.UpdatedAt).IsModified = true;
-        return Task.CompletedTask;
     }
 
     public Task<bool> ProviderExistsAsync(ProviderName provider, CancellationToken cancellationToken) =>
-        context.PaymentProviders.AnyAsync(candidate => candidate.Name == provider.Value && candidate.IsEnabled, cancellationToken);
+        context.PaymentProviders.AsNoTracking()
+            .AnyAsync(candidate => candidate.Name == provider.Value && candidate.IsEnabled, cancellationToken);
 
     public async Task<IReadOnlyList<string>> GetEnabledProviderNamesAsync(CancellationToken cancellationToken) =>
         await context.PaymentProviders.AsNoTracking()
@@ -96,14 +96,15 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
 
     public async Task<ProviderConfiguration?> GetProviderConfigurationAsync(Guid providerAccountId, CancellationToken cancellationToken)
     {
-        var row = await context.ProviderAccounts.Include(account => account.ProviderCurrencyRoutes)
+        var row = await context.ProviderAccounts.AsNoTracking()
+            .Include(account => account.ProviderCurrencyRoutes)
             .SingleOrDefaultAsync(account => account.Id == providerAccountId, cancellationToken);
         if (row is null) return null;
         var provider = ProviderName.Create(row.ProviderName).Value;
         var routes = row.ProviderCurrencyRoutes.Select(route => ProviderCurrencyRoute.Create(route.Id, route.ProviderAccountId,
             route.IntegrationCurrency, route.SettlementCurrency, Enum.Parse<PresentmentMode>(route.PresentmentMode),
             route.IsEnabled, route.ShortHoldDays, route.ReserveRate, route.DisputeHoldDays,
-            route.RequiresDailyReconciliation, adapterSupportsRoute: true).Value);
+            route.RequiresDailyReconciliation, adapterSupportsRoute: true, provider).Value);
         return ProviderConfiguration.Reconstitute(row.Id, provider, Enum.Parse<ProviderEnvironment>(row.Environment),
             row.ExternalAccountId, Enum.Parse<ProviderAccountStatus>(row.Status), row.CredentialSecretName,
             row.WebhookSecretName, routes, row.CreatedAt, row.UpdatedAt);
@@ -118,50 +119,59 @@ public sealed class PaymentConfigurationRepository(AppDbContext context) : IPaym
             CreatedAt = configuration.CreatedAt, UpdatedAt = configuration.UpdatedAt
         }, cancellationToken);
 
-    public Task UpdateProviderConfigurationAsync(ProviderConfiguration configuration, CancellationToken cancellationToken)
+    public async Task UpdateProviderConfigurationAsync(ProviderConfiguration configuration, CancellationToken cancellationToken)
     {
-        var account = context.ProviderAccounts.Local.SingleOrDefault(candidate => candidate.Id == configuration.Id);
-        if (account is null)
+        if (configuration.ExpectedPreviousStatus is { } expectedPrev)
         {
-            account = new ProviderAccountDataModel { Id = configuration.Id };
-            context.ProviderAccounts.Attach(account);
+            var expectedStatus = expectedPrev.ToString();
+            var nextStatus = configuration.Status.ToString();
+            var affected = await context.ProviderAccounts
+                .Where(a => a.Id == configuration.Id && a.Status == expectedStatus)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(a => a.Status, nextStatus)
+                    .SetProperty(a => a.UpdatedAt, configuration.UpdatedAt),
+                    cancellationToken);
+
+            if (affected != 1)
+            {
+                throw new InvalidOperationException(
+                    $"ProviderAccount {configuration.Id} transition from '{expectedStatus}' to '{nextStatus}' affected {affected} rows.");
+            }
         }
-        account.Status = configuration.Status.ToString();
-        account.UpdatedAt = configuration.UpdatedAt;
-        context.Entry(account).Property(candidate => candidate.Status).IsModified = true;
-        context.Entry(account).Property(candidate => candidate.UpdatedAt).IsModified = true;
+        else if (configuration.UpdatedAt is { } updatedAt)
+        {
+            await context.ProviderAccounts
+                .Where(a => a.Id == configuration.Id)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(a => a.UpdatedAt, updatedAt),
+                    cancellationToken);
+        }
+
         foreach (var route in configuration.Routes)
         {
-            var routeRow = context.ProviderCurrencyRoutes.Local.SingleOrDefault(candidate => candidate.Id == route.Id);
-            if (routeRow is null)
+            var presentmentMode = route.PresentmentMode.ToString();
+            var routeUpdated = await context.ProviderCurrencyRoutes
+                .Where(candidate => candidate.Id == route.Id)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(candidate => candidate.SettlementCurrency, route.SettlementCurrency)
+                    .SetProperty(candidate => candidate.PresentmentMode, presentmentMode)
+                    .SetProperty(candidate => candidate.IsEnabled, route.IsEnabled)
+                    .SetProperty(candidate => candidate.ShortHoldDays, route.ShortHoldDays)
+                    .SetProperty(candidate => candidate.ReserveRate, route.ReserveRate)
+                    .SetProperty(candidate => candidate.DisputeHoldDays, route.DisputeHoldDays)
+                    .SetProperty(candidate => candidate.RequiresDailyReconciliation, route.RequiresDailyReconciliation),
+                    cancellationToken);
+
+            if (routeUpdated == 0)
             {
-                routeRow = new ProviderCurrencyRouteDataModel
+                await context.ProviderCurrencyRoutes.AddAsync(new ProviderCurrencyRouteDataModel
                 {
                     Id = route.Id, ProviderAccountId = configuration.Id, IntegrationCurrency = route.IntegrationCurrency,
-                    SettlementCurrency = route.SettlementCurrency, PresentmentMode = route.PresentmentMode.ToString(),
+                    SettlementCurrency = route.SettlementCurrency, PresentmentMode = presentmentMode,
                     IsEnabled = route.IsEnabled, ShortHoldDays = route.ShortHoldDays, ReserveRate = route.ReserveRate,
                     DisputeHoldDays = route.DisputeHoldDays, RequiresDailyReconciliation = route.RequiresDailyReconciliation
-                };
-                context.ProviderCurrencyRoutes.Add(routeRow);
-            }
-            else
-            {
-                routeRow.SettlementCurrency = route.SettlementCurrency;
-                routeRow.PresentmentMode = route.PresentmentMode.ToString();
-                routeRow.IsEnabled = route.IsEnabled;
-                routeRow.ShortHoldDays = route.ShortHoldDays;
-                routeRow.ReserveRate = route.ReserveRate;
-                routeRow.DisputeHoldDays = route.DisputeHoldDays;
-                routeRow.RequiresDailyReconciliation = route.RequiresDailyReconciliation;
-                context.Entry(routeRow).Property(candidate => candidate.SettlementCurrency).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.PresentmentMode).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.IsEnabled).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.ShortHoldDays).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.ReserveRate).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.DisputeHoldDays).IsModified = true;
-                context.Entry(routeRow).Property(candidate => candidate.RequiresDailyReconciliation).IsModified = true;
+                }, cancellationToken);
             }
         }
-        return Task.CompletedTask;
     }
 }

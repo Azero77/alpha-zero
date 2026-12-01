@@ -1,8 +1,4 @@
 using System.Security.Claims;
-using AlphaZero.Modules.Payments.Application.Finance;
-using AlphaZero.Modules.Payments.Application.Queries;
-using AlphaZero.Modules.Payments.Domain.Finance;
-using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Infrastructure.Tenats;
 using ErrorOr;
@@ -11,30 +7,6 @@ namespace AlphaZero.Modules.Payments.Presentation.Endpoints;
 
 internal static class PaymentsEndpointContext
 {
-    public static ProviderAccountDto ToDto(this ProviderConfiguration account) => new(
-        account.Id,
-        account.Provider.Value,
-        account.Environment.ToString(),
-        account.ExternalAccountId,
-        account.Status.ToString(),
-        account.CredentialSecretName,
-        account.WebhookSecretName,
-        account.CreatedAt,
-        account.UpdatedAt,
-        account.Routes.Select(ToDto).ToArray());
-
-    public static ProviderRouteDto ToDto(this ProviderCurrencyRoute route) => new(
-        route.Id,
-        route.ProviderAccountId,
-        route.IntegrationCurrency,
-        route.SettlementCurrency,
-        route.PresentmentMode.ToString(),
-        route.IsEnabled,
-        route.ShortHoldDays,
-        route.ReserveRate,
-        route.DisputeHoldDays,
-        route.RequiresDailyReconciliation);
-
     public static Guid? ResolveActorUserId(ClaimsPrincipal user) =>
         user.ToTenantUserDTO()?.UserId ?? user.ToPrincipalDTO()?.PrincipalId;
 
@@ -80,29 +52,4 @@ internal static class PaymentsEndpointContext
             ? ErrorOrFactory.From<Guid?>(reqTenant)
             : ErrorOrFactory.From<Guid?>(null);
     }
-
-    public static PaymentReviewCaseDto ToDto(this PaymentReviewCase reviewCase) => new(
-        reviewCase.Id,
-        reviewCase.TenantId,
-        reviewCase.ProviderAccountId,
-        reviewCase.PayableAccountId,
-        reviewCase.CheckoutSessionId,
-        reviewCase.TargetUserId,
-        reviewCase.TargetProductId,
-        reviewCase.TargetPriceId,
-        reviewCase.TargetProviderCurrencyRouteId,
-        reviewCase.PurchaseId,
-        reviewCase.ProviderTransactionId,
-        reviewCase.ResolutionProviderTransactionId,
-        reviewCase.Amount.Amount,
-        reviewCase.Amount.Currency,
-        reviewCase.Type.ToString(),
-        reviewCase.Status.ToString(),
-        reviewCase.OpenedByUserId,
-        reviewCase.ApprovedByUserId,
-        reviewCase.ProviderSupportReference,
-        reviewCase.EvidenceReference,
-        reviewCase.Resolution,
-        reviewCase.CreatedAt,
-        reviewCase.ResolvedAt);
 }

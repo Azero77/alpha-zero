@@ -94,8 +94,8 @@ public sealed class ListUnappliedTransactionsHandler(IFinanceReviewStore store)
 
 public sealed record ListReviewCases(
     Guid? TenantId = null,
-    PaymentReviewCaseStatus? Status = null,
-    PaymentReviewCaseType? Type = null,
+    string? Status = null,
+    string? Type = null,
     Guid? ProviderAccountId = null,
     int Page = 1,
     int PageSize = 25) : IQuery<PaymentReviewCasesPage>;
@@ -114,10 +114,26 @@ public sealed class ListReviewCasesHandler(IFinanceReviewStore store)
         if (request.ProviderAccountId is { } pid && pid == Guid.Empty)
             return Error.Validation("Payments.ProviderAccount", "ProviderAccountId filter cannot be empty.");
 
+        PaymentReviewCaseStatus? parsedStatus = null;
+        if (!string.IsNullOrWhiteSpace(request.Status))
+        {
+            if (!Enum.TryParse<PaymentReviewCaseStatus>(request.Status.Trim(), ignoreCase: true, out var statusValue))
+                return Error.Validation("PaymentReviewCase.Status", "Invalid PaymentReviewCase status filter.");
+            parsedStatus = statusValue;
+        }
+
+        PaymentReviewCaseType? parsedType = null;
+        if (!string.IsNullOrWhiteSpace(request.Type))
+        {
+            if (!Enum.TryParse<PaymentReviewCaseType>(request.Type.Trim(), ignoreCase: true, out var typeValue))
+                return Error.Validation("PaymentReviewCase.Type", "Invalid PaymentReviewCase type filter.");
+            parsedType = typeValue;
+        }
+
         return await store.ListReviewCasesAsync(
             request.TenantId,
-            request.Status,
-            request.Type,
+            parsedStatus,
+            parsedType,
             request.ProviderAccountId,
             request.Page,
             request.PageSize,

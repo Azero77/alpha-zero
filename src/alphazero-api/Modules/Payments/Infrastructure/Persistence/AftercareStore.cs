@@ -1,4 +1,5 @@
 using AlphaZero.Modules.Payments.Application.Aftercare;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Aftercare;
 using AlphaZero.Modules.Payments.Domain.Ledger;
 using AlphaZero.Modules.Payments.Domain.Purchases;
@@ -22,44 +23,37 @@ public sealed class AftercareStore(AppDbContext context) : IAftercareStore
             select new { Purchase = p, a.ProviderName })
             .SingleOrDefaultAsync(cancellationToken);
 
-        return row is null ? null : new PurchaseProviderSnapshot(ToDomain(row.Purchase), row.ProviderName);
+        return row is null ? null : new PurchaseProviderSnapshot(PaymentsPersistenceHelpers.ToDomain(row.Purchase), row.ProviderName);
     }
 
     public async Task<Purchase?> LockPurchaseAsync(Guid purchaseId, CancellationToken cancellationToken)
     {
         var row = await context.Purchases
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""Purchases"" WHERE ""Id"" = {purchaseId} FOR NO KEY UPDATE")
+            .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
-        return row is null ? null : ToDomain(row);
+        return row is null ? null : PaymentsPersistenceHelpers.ToDomain(row);
     }
 
-    public Task UpdatePurchaseAsync(Purchase purchase, CancellationToken cancellationToken)
+    public async Task UpdatePurchaseAsync(Purchase purchase, CancellationToken cancellationToken)
     {
-        if (purchase.ExpectedPreviousStatus is null)
-            return Task.CompletedTask;
+        if (purchase.ExpectedPreviousStatus is not { } expectedPrev)
+            return;
 
-        var row = context.Purchases.Local.SingleOrDefault(p => p.Id == purchase.Id);
-        if (row is null)
-        {
-            row = new PurchaseDataModel { Id = purchase.Id };
-            context.Purchases.Attach(row);
-        }
+        var expectedStatus = expectedPrev.ToString();
+        var nextStatus = purchase.Status.ToString();
+        var affected = await context.Purchases
+            .Where(p => p.Id == purchase.Id && p.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(p => p.Status, nextStatus)
+                .SetProperty(p => p.RefundedAt, purchase.RefundedAt),
+                cancellationToken);
 
-        if (purchase.ExpectedPreviousStatus is { } expectedPrev
-            && !string.IsNullOrEmpty(row.Status)
-            && !string.Equals(row.Status, expectedPrev.ToString(), StringComparison.Ordinal))
+        if (affected != 1)
         {
             throw new InvalidOperationException(
-                $"Expected Purchase {purchase.Id} status '{expectedPrev}' but found '{row.Status}'.");
+                $"Purchase {purchase.Id} transition from '{expectedStatus}' to '{nextStatus}' affected {affected} rows.");
         }
-
-        var entry = context.Entry(row);
-        row.Status = purchase.Status.ToString();
-        row.RefundedAt = purchase.RefundedAt;
-
-        entry.Property(p => p.Status).IsModified = true;
-        entry.Property(p => p.RefundedAt).IsModified = true;
-        return Task.CompletedTask;
     }
 
     public async Task<RefundabilitySnapshot> GetRefundabilitySnapshotAsync(
@@ -97,6 +91,7 @@ public sealed class AftercareStore(AppDbContext context) : IAftercareStore
     {
         var row = await context.Refunds
             .FromSqlInterpolated($@"SELECT * FROM ""Payments"".""Refunds"" WHERE ""PaymentReviewCaseId"" = {reviewCaseId} FOR NO KEY UPDATE")
+            .AsNoTracking()
             .SingleOrDefaultAsync(cancellationToken);
         return row is null ? null : ToDomain(row);
     }
@@ -120,52 +115,34 @@ public sealed class AftercareStore(AppDbContext context) : IAftercareStore
             ExternalRefundId = refund.ExternalRefundId,
             ProviderFeeRefunded = refund.ProviderFeeRefunded.Amount,
             Status = refund.Status.ToString(),
-            CreatedAt = refund.CreatedAt,
-            CompletedAt = refund.CompletedAt
+            CreatedAt = PaymentTimestamps.NormalizeUtc(refund.CreatedAt),
+            CompletedAt = refund.CompletedAt is { } ca ? PaymentTimestamps.NormalizeUtc(ca) : null
         }, cancellationToken);
 
-    public Task UpdateRefundAsync(Refund refund, CancellationToken cancellationToken)
+    public async Task UpdateRefundAsync(Refund refund, CancellationToken cancellationToken)
     {
-        var row = context.Refunds.Local.SingleOrDefault(r => r.Id == refund.Id);
-        if (row is null)
-        {
-            row = new RefundDataModel { Id = refund.Id };
-            context.Refunds.Attach(row);
-        }
+        if (refund.ExpectedPreviousStatus is not { } expectedPrev)
+            return;
 
-        if (refund.ExpectedPreviousStatus is { } expectedPrev
-            && !string.IsNullOrEmpty(row.Status)
-            && !string.Equals(row.Status, expectedPrev.ToString(), StringComparison.Ordinal))
+        var expectedStatus = expectedPrev.ToString();
+        var nextStatus = refund.Status.ToString();
+        var completedAt = refund.CompletedAt is { } ca ? PaymentTimestamps.NormalizeUtc(ca) : (DateTime?)null;
+
+        var affected = await context.Refunds
+            .Where(r => r.Id == refund.Id && r.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(r => r.Status, nextStatus)
+                .SetProperty(r => r.CompletedAt, completedAt)
+                .SetProperty(r => r.ProviderTransactionId, refund.ProviderTransactionId)
+                .SetProperty(r => r.ExternalRefundId, refund.ExternalRefundId)
+                .SetProperty(r => r.ProviderFeeRefunded, refund.ProviderFeeRefunded.Amount),
+                cancellationToken);
+
+        if (affected != 1)
         {
             throw new InvalidOperationException(
-                $"Expected Refund {refund.Id} status '{expectedPrev}' but found '{row.Status}'.");
+                $"Refund {refund.Id} transition from '{expectedStatus}' to '{nextStatus}' affected {affected} rows.");
         }
-
-        var entry = context.Entry(row);
-        row.Status = refund.Status.ToString();
-        row.CompletedAt = refund.CompletedAt;
-        entry.Property(r => r.Status).IsModified = true;
-        entry.Property(r => r.CompletedAt).IsModified = true;
-
-        if (row.ProviderTransactionId != refund.ProviderTransactionId)
-        {
-            row.ProviderTransactionId = refund.ProviderTransactionId;
-            entry.Property(r => r.ProviderTransactionId).IsModified = true;
-        }
-
-        if (!string.Equals(row.ExternalRefundId, refund.ExternalRefundId, StringComparison.Ordinal))
-        {
-            row.ExternalRefundId = refund.ExternalRefundId;
-            entry.Property(r => r.ExternalRefundId).IsModified = true;
-        }
-
-        if (row.ProviderFeeRefunded != refund.ProviderFeeRefunded.Amount)
-        {
-            row.ProviderFeeRefunded = refund.ProviderFeeRefunded.Amount;
-            entry.Property(r => r.ProviderFeeRefunded).IsModified = true;
-        }
-
-        return Task.CompletedTask;
     }
 
     public async Task LockAcademyPayableAccountAsync(
@@ -209,27 +186,6 @@ public sealed class AftercareStore(AppDbContext context) : IAftercareStore
             .Select(e => (Guid?)e.Id)
             .FirstOrDefaultAsync(cancellationToken);
 
-    private static Purchase ToDomain(PurchaseDataModel row) =>
-        Purchase.Reconstitute(
-            row.Id,
-            row.TenantId,
-            row.UserId,
-            row.ProductId,
-            row.PriceId,
-            row.CheckoutSessionId,
-            row.ProviderAccountId,
-            row.ProviderTransactionId,
-            row.ItemTitle,
-            Money.Create(row.PresentmentAmount, row.PresentmentCurrency).Value,
-            Money.Create(row.SettlementAmount, row.SettlementCurrency).Value,
-            row.FxRate,
-            Money.Create(row.ProviderFee, row.SettlementCurrency, allowZero: true).Value,
-            row.CommissionShare,
-            row.ExternalPaymentId,
-            Enum.Parse<PurchaseStatus>(row.Status),
-            row.PaidAt,
-            row.RefundedAt);
-
     private static Refund ToDomain(RefundDataModel row) =>
         Refund.Reconstitute(
             row.Id,
@@ -247,6 +203,6 @@ public sealed class AftercareStore(AppDbContext context) : IAftercareStore
             row.ExternalRefundId,
             Money.Create(row.ProviderFeeRefunded, row.Currency, allowZero: true).Value,
             Enum.Parse<RefundStatus>(row.Status),
-            row.CreatedAt,
-            row.CompletedAt);
+            PaymentTimestamps.NormalizeUtc(row.CreatedAt),
+            row.CompletedAt is { } ca ? PaymentTimestamps.NormalizeUtc(ca) : null);
 }

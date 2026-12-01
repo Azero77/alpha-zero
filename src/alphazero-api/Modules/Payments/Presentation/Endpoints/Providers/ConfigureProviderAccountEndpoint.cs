@@ -1,10 +1,8 @@
 using AlphaZero.Modules.Payments.Application.Queries;
 using AlphaZero.Modules.Payments.Application.Settings;
-using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -16,7 +14,7 @@ public sealed record ConfigureProviderAccountRequest
     public string ProviderName { get; init; } = string.Empty;
     public string Environment { get; init; } = string.Empty;
     public string ExternalAccountId { get; init; } = string.Empty;
-    public string Status { get; init; } = nameof(ProviderAccountStatus.Active);
+    public string Status { get; init; } = "Active";
     public string CredentialSecretName { get; init; } = string.Empty;
     public string WebhookSecretName { get; init; } = string.Empty;
 }
@@ -33,27 +31,13 @@ public sealed class ConfigureProviderAccountEndpoint(PaymentsModule module)
 
     public override async Task HandleAsync(ConfigureProviderAccountRequest req, CancellationToken ct)
     {
-        if (!Enum.TryParse<ProviderEnvironment>(req.Environment, ignoreCase: true, out var environment))
-        {
-            await this.SendErrorResponseAsync(
-                [Error.Validation("ProviderAccount.Environment", "Environment must be Test or Live.")], ct);
-            return;
-        }
-
-        if (!Enum.TryParse<ProviderAccountStatus>(req.Status, ignoreCase: true, out var status))
-        {
-            await this.SendErrorResponseAsync(
-                [Error.Validation("ProviderAccount.Status", "Status must be Active, Degraded, or Disabled.")], ct);
-            return;
-        }
-
         var id = req.Id is { } provided && provided != Guid.Empty ? provided : Guid.CreateVersion7();
         var result = await module.Send(new ConfigureProviderAccount(
             id,
             req.ProviderName,
-            environment,
+            req.Environment,
             req.ExternalAccountId,
-            status,
+            req.Status,
             req.CredentialSecretName,
             req.WebhookSecretName), ct);
         if (result.IsError)
@@ -62,6 +46,6 @@ public sealed class ConfigureProviderAccountEndpoint(PaymentsModule module)
             return;
         }
 
-        await Send.ResponseAsync(result.Value.ToDto(), StatusCodes.Status201Created, ct);
+        await Send.ResponseAsync(result.Value, StatusCodes.Status201Created, ct);
     }
 }

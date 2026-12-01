@@ -1,10 +1,8 @@
 using AlphaZero.Modules.Payments.Application.Queries;
 using AlphaZero.Modules.Payments.Application.Settings;
-using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -16,7 +14,7 @@ public sealed record ConfigureProviderCurrencyRouteRequest
     public Guid? RouteId { get; init; }
     public string IntegrationCurrency { get; init; } = string.Empty;
     public string SettlementCurrency { get; init; } = string.Empty;
-    public string PresentmentMode { get; init; } = nameof(Domain.Providers.PresentmentMode.Exact);
+    public string PresentmentMode { get; init; } = "Exact";
     public bool Enabled { get; init; }
     public short ShortHoldDays { get; init; }
     public decimal ReserveRate { get; init; }
@@ -36,13 +34,6 @@ public sealed class ConfigureProviderCurrencyRouteEndpoint(PaymentsModule module
 
     public override async Task HandleAsync(ConfigureProviderCurrencyRouteRequest req, CancellationToken ct)
     {
-        if (!Enum.TryParse<PresentmentMode>(req.PresentmentMode, ignoreCase: true, out var presentmentMode))
-        {
-            await this.SendErrorResponseAsync(
-                [Error.Validation("ProviderCurrencyRoute.PresentmentMode", "PresentmentMode must be Exact or Adaptive.")], ct);
-            return;
-        }
-
         var routeId = req.RouteId is { } provided && provided != Guid.Empty ? provided : Guid.CreateVersion7();
         var integrationCurrency = (req.IntegrationCurrency ?? string.Empty).Trim().ToUpperInvariant();
         var settlementCurrency = (req.SettlementCurrency ?? string.Empty).Trim().ToUpperInvariant();
@@ -52,7 +43,7 @@ public sealed class ConfigureProviderCurrencyRouteEndpoint(PaymentsModule module
             routeId,
             integrationCurrency,
             settlementCurrency,
-            presentmentMode,
+            req.PresentmentMode,
             req.Enabled,
             req.ShortHoldDays,
             req.ReserveRate,
@@ -64,6 +55,6 @@ public sealed class ConfigureProviderCurrencyRouteEndpoint(PaymentsModule module
             return;
         }
 
-        await Send.OkAsync(result.Value.ToDto(), ct);
+        await Send.OkAsync(result.Value, ct);
     }
 }

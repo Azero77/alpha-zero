@@ -45,6 +45,6 @@ public sealed class DecidePaymentReviewEndpoint(PaymentsModule module)
             return;
         }
 
-        await Send.OkAsync(result.Value.ToDto(), ct);
+        await Send.OkAsync(result.Value, ct);
     }
 }

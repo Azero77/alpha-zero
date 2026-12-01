@@ -51,6 +51,7 @@ public interface IFinanceReviewStore
     Task<Product?> GetProductAsync(Guid productId, CancellationToken cancellationToken);
     Task<AcademyPaymentSettingsSnapshot?> GetSettingsAsync(Guid tenantId, CancellationToken cancellationToken);
     Task<Purchase?> GetPurchaseByIdAsync(Guid purchaseId, CancellationToken cancellationToken);
+    Task<Purchase?> LockPurchaseAsync(Guid purchaseId, CancellationToken cancellationToken);
     Task<Purchase?> FindPurchaseByMovementAsync(Guid movementId, CancellationToken cancellationToken);
     Task<Guid?> FindLedgerEntryIdByReviewCaseAsync(Guid reviewCaseId, CancellationToken cancellationToken);
 

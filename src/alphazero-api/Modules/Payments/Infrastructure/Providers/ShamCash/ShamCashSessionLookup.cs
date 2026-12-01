@@ -1,4 +1,5 @@
 using System.Linq.Expressions;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities;
@@ -76,8 +77,8 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
         DateTime windowEndUtc,
         CancellationToken cancellationToken)
     {
-        var start = EnsureUtc(windowStartUtc);
-        var end = EnsureUtc(windowEndUtc);
+        var start = PaymentTimestamps.NormalizeUtc(windowStartUtc);
+        var end = PaymentTimestamps.NormalizeUtc(windowEndUtc);
 
         var rows = await context.CheckoutSessions.AsNoTracking()
             .Where(s => s.ProviderCurrencyRoute.ProviderAccountId == providerAccountId
@@ -96,7 +97,7 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
         int limit,
         CancellationToken cancellationToken)
     {
-        var cutoff = EnsureUtc(createdBeforeUtc);
+        var cutoff = PaymentTimestamps.NormalizeUtc(createdBeforeUtc);
         var rows = await context.CheckoutSessions.AsNoTracking()
             .Where(s => s.ProviderCurrencyRoute.ProviderAccountId == providerAccountId
                         && s.Status == "Pending"
@@ -129,18 +130,13 @@ public sealed class ShamCashSessionLookup(AppDbContext context) : IShamCashSessi
         row.ProviderAccountId,
         row.ExternalCheckoutId,
         row.Status,
-        EnsureUtc(row.CreatedAt),
+        PaymentTimestamps.NormalizeUtc(row.CreatedAt),
         row.LockedAmount,
         row.LockedCurrency,
         row.IntegrationCurrency,
         Enum.Parse<PresentmentMode>(row.PresentmentMode),
         row.FundingExternalTransactionId,
         row.SettlementCurrency);
-
-    private static DateTime EnsureUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
 
     private sealed record SessionRow(
         Guid Id,

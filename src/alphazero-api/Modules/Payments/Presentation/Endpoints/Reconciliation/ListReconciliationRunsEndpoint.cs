@@ -1,9 +1,7 @@
 using AlphaZero.Modules.Payments.Application.Reconciliation;
-using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -29,21 +27,8 @@ public sealed class ListReconciliationRunsEndpoint(PaymentsModule module)
 
     public override async Task HandleAsync(ListReconciliationRunsRequest req, CancellationToken ct)
     {
-        ReconciliationRunKind? parsedKind = null;
-        if (!string.IsNullOrWhiteSpace(req.Kind))
-        {
-            if (!Enum.TryParse<ReconciliationRunKind>(req.Kind, ignoreCase: true, out var kind))
-            {
-                await this.SendErrorResponseAsync(
-                    [Error.Validation("Reconciliation.Kind", "Unsupported reconciliation run kind.")], ct);
-                return;
-            }
-
-            parsedKind = kind;
-        }
-
         var result = await module.Send(
-            new ListReconciliationRuns(req.ProviderAccountId, parsedKind, req.Page, req.PageSize), ct);
+            new ListReconciliationRuns(req.ProviderAccountId, req.Kind, req.Page, req.PageSize), ct);
         if (result.IsError)
         {
             await this.SendErrorResponseAsync(result.Errors, ct);

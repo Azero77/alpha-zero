@@ -89,7 +89,7 @@ public sealed class CheckoutApplicationTests
             fixture.RouteId));
 
         result.IsError.Should().BeFalse();
-        result.Value.Session.Status.Should().Be(CheckoutSessionStatus.Pending);
+        result.Value.Session.Status.Should().Be(nameof(CheckoutSessionStatus.Pending));
         result.Value.Session.ExternalCheckoutId.Should().Be($"inv-{result.Value.Session.Id:N}");
         result.Value.Hosted.HostedUrl.Should().Be($"https://shamcash.example/pay/{result.Value.Session.Id:N}");
         result.Value.Hosted.ExpiresAt.Should().Be(expiresAt);
@@ -155,7 +155,7 @@ public sealed class CheckoutApplicationTests
         result.IsError.Should().BeFalse();
         staleSession.Status.Should().Be(CheckoutSessionStatus.Expired);
         result.Value.Session.Id.Should().NotBe(staleSession.Id);
-        result.Value.Session.Status.Should().Be(CheckoutSessionStatus.Pending);
+        result.Value.Session.Status.Should().Be(nameof(CheckoutSessionStatus.Pending));
         result.Value.Session.ExternalCheckoutId.Should().StartWith("inv-fresh-");
         result.Value.Hosted.Metadata.PaymentNote.Should().Be("AZ1-FRESH");
         fixture.Repository.Sessions.Should().HaveCount(2);

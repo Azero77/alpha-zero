@@ -51,30 +51,30 @@ public sealed class PaymentsConfigurationTests : IAsyncLifetime
 
         var accountId = Guid.NewGuid();
         var accountResult = await SendAsync(services, new ConfigureProviderAccount(
-            accountId, "sham-cash", ProviderEnvironment.Test, "acct-sc-1",
-            ProviderAccountStatus.Active, "shamcash/test/api", "shamcash/test/webhook"));
+            accountId, "sham-cash", "Test", "acct-sc-1",
+            "Active", "shamcash/test/api", "shamcash/test/webhook"));
         accountResult.IsError.Should().BeFalse();
 
         // Unsupported route (EUR) cannot be enabled
         var eurEnabled = await SendAsync(services, new ConfigureProviderCurrencyRoute(
-            accountId, Guid.NewGuid(), "EUR", "EUR", PresentmentMode.Exact, true,
+            accountId, Guid.NewGuid(), "EUR", "EUR", "Exact", true,
             0, 0, 0, true));
         eurEnabled.IsError.Should().BeTrue();
         eurEnabled.FirstError.Code.Should().Be("ProviderCurrencyRoute.Capability");
 
         // Disabled EUR route is allowed without provisioning Ledger accounts
         var eurDisabled = await SendAsync(services, new ConfigureProviderCurrencyRoute(
-            accountId, Guid.NewGuid(), "EUR", "EUR", PresentmentMode.Exact, false,
+            accountId, Guid.NewGuid(), "EUR", "EUR", "Exact", false,
             0, 0, 0, true));
         eurDisabled.IsError.Should().BeFalse();
 
         // Enabled SYP route provisions 4 structural accounts (and replay is idempotent)
         var sypRouteId = Guid.NewGuid();
         (await SendAsync(services, new ConfigureProviderCurrencyRoute(
-            accountId, sypRouteId, "SYP", "SYP", PresentmentMode.Exact, true,
+            accountId, sypRouteId, "SYP", "SYP", "Exact", true,
             0, 0, 0, true))).IsError.Should().BeFalse();
         (await SendAsync(services, new ConfigureProviderCurrencyRoute(
-            accountId, sypRouteId, "SYP", "SYP", PresentmentMode.Exact, true,
+            accountId, sypRouteId, "SYP", "SYP", "Exact", true,
             0, 0, 0, true))).IsError.Should().BeFalse();
 
         var tenantId = Guid.NewGuid();
@@ -105,7 +105,7 @@ public sealed class PaymentsConfigurationTests : IAsyncLifetime
         // Now add a USD route AFTER academy opt-in and capture a purchase — CapturePurchase must idempotently ensure AcademyPayable
         var usdRouteId = Guid.NewGuid();
         (await SendAsync(services, new ConfigureProviderCurrencyRoute(
-            accountId, usdRouteId, "USD", "USD", PresentmentMode.Exact, true,
+            accountId, usdRouteId, "USD", "USD", "Exact", true,
             0, 0, 0, true))).IsError.Should().BeFalse();
 
         var productId = Guid.NewGuid();
@@ -136,8 +136,8 @@ public sealed class PaymentsConfigurationTests : IAsyncLifetime
         capture.IsError.Should().BeFalse();
 
         // Status change and route disable
-        (await SendAsync(services, new SetProviderAccountStatus(accountId, ProviderAccountStatus.Degraded)))
-            .Value.Status.Should().Be(ProviderAccountStatus.Degraded);
+        (await SendAsync(services, new SetProviderAccountStatus(accountId, "Degraded")))
+            .Value.Status.Should().Be("Degraded");
         (await SendAsync(services, new DisableProviderCurrencyRoute(accountId, sypRouteId)))
             .IsError.Should().BeFalse();
 
