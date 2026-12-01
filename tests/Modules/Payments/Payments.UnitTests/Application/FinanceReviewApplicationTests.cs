@@ -31,7 +31,7 @@ public sealed class FinanceReviewApplicationTests
         // 25 > 50 - 30 = 20 available
         var overAllocated = await sender.Send(new OpenPaymentReview(
             fixture.TenantId,
-            PaymentReviewCaseType.ApplyUnappliedFunds,
+            nameof(PaymentReviewCaseType.ApplyUnappliedFunds),
             fixture.ProviderAccountId,
             fixture.IncomingTx.Id,
             fixture.Session.Id,
@@ -53,7 +53,7 @@ public sealed class FinanceReviewApplicationTests
 
         var enrolled = await enrolledSender.Send(new OpenPaymentReview(
             enrolledFixture.TenantId,
-            PaymentReviewCaseType.ApplyUnappliedFunds,
+            nameof(PaymentReviewCaseType.ApplyUnappliedFunds),
             enrolledFixture.ProviderAccountId,
             enrolledFixture.IncomingTx.Id,
             enrolledFixture.Session.Id,
@@ -120,6 +120,83 @@ public sealed class FinanceReviewApplicationTests
 
         result.IsError.Should().BeTrue();
         result.FirstError.Code.Should().Be("UnappliedReturn.OutgoingMovementAlreadyLinked");
+    }
+
+    [Fact]
+    public async Task Open_unapplied_return_rejects_tenant_scoped_caller_on_wholly_unmatched_movement()
+    {
+        var fixture = new ReviewFixture(movementAmount: 100m, remainingUnapplied: 100m, approvedUnresolved: 0m);
+        var unmatchedNoExtPayment = ProviderTransaction.Record(
+            Guid.NewGuid(), fixture.ProviderAccountId, null, "in-unmatched-1", null, null,
+            ProviderTransactionType.Transfer, ProviderTransactionDirection.Incoming,
+            Money.Create(100m, "USD").Value, Money.Create(0m, "USD", allowZero: true).Value,
+            fixture.Clock.Now, fixture.Clock.Now).Value;
+        fixture.Store.Movements[(unmatchedNoExtPayment.ProviderAccountId, unmatchedNoExtPayment.ExternalTransactionId)] = unmatchedNoExtPayment;
+
+        var unmatchedNoSession = ProviderTransaction.Record(
+            Guid.NewGuid(), fixture.ProviderAccountId, null, "in-unmatched-2", "inv-unknown", null,
+            ProviderTransactionType.Transfer, ProviderTransactionDirection.Incoming,
+            Money.Create(100m, "USD").Value, Money.Create(0m, "USD", allowZero: true).Value,
+            fixture.Clock.Now, fixture.Clock.Now).Value;
+        fixture.Store.Movements[(unmatchedNoSession.ProviderAccountId, unmatchedNoSession.ExternalTransactionId)] = unmatchedNoSession;
+        fixture.Store.SessionTenantsByExternalCheckout[(fixture.ProviderAccountId, "inv-unknown")] = null;
+
+        await using var sp = fixture.BuildServiceProvider(hasActiveEnrollment: false);
+        var sender = sp.GetRequiredService<ISender>();
+
+        var tenantNullExt = await sender.Send(new OpenPaymentReview(
+            fixture.TenantId,
+            nameof(PaymentReviewCaseType.UnappliedReturn),
+            fixture.ProviderAccountId,
+            unmatchedNoExtPayment.Id,
+            null, null, null, null, null, null,
+            50m,
+            "USD",
+            null, null,
+            fixture.MakerId,
+            null,
+            "ev-tenant-unmatched-1"));
+
+        tenantNullExt.IsError.Should().BeTrue();
+        tenantNullExt.FirstError.Type.Should().Be(ErrorType.Forbidden);
+
+        var tenantNoLinkedSession = await sender.Send(new OpenPaymentReview(
+            fixture.TenantId,
+            nameof(PaymentReviewCaseType.UnappliedReturn),
+            fixture.ProviderAccountId,
+            unmatchedNoSession.Id,
+            null, null, null, null, null, null,
+            50m,
+            "USD",
+            null, null,
+            fixture.MakerId,
+            null,
+            "ev-tenant-unmatched-2"));
+
+        tenantNoLinkedSession.IsError.Should().BeTrue();
+        tenantNoLinkedSession.FirstError.Type.Should().Be(ErrorType.Forbidden);
+
+        // Platform-scoped caller (TenantId == null) is allowed on wholly unmatched movements
+        var platformResult = await sender.Send(new OpenPaymentReview(
+            null,
+            nameof(PaymentReviewCaseType.UnappliedReturn),
+            fixture.ProviderAccountId,
+            unmatchedNoExtPayment.Id,
+            null, null, null, null, null, null,
+            50m,
+            "USD",
+            null, null,
+            fixture.MakerId,
+            null,
+            "ev-platform-unmatched"));
+
+        platformResult.IsError.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Open_payment_review_is_a_single_transactional_command()
+    {
+        typeof(OpenPaymentReview).Should().Implement<AlphaZero.Shared.Application.ITransactionalCommand>();
     }
 
     private sealed class ReviewFixture
@@ -243,6 +320,7 @@ public sealed class FinanceReviewApplicationTests
         public Dictionary<Guid, PaymentReviewCase> Cases { get; } = [];
         public Dictionary<(Guid ProviderAccountId, string ExternalTransactionId), ProviderTransaction> Movements { get; } =
             new() { [(incomingTx.ProviderAccountId, incomingTx.ExternalTransactionId)] = incomingTx };
+        public Dictionary<(Guid ProviderAccountId, string ExternalCheckoutId), Guid?> SessionTenantsByExternalCheckout { get; } = [];
         public HashSet<Guid> LinkedOutgoingIds { get; } = [];
 
         public Task<ProviderTransaction?> GetMovementByIdAsync(Guid movementId, CancellationToken cancellationToken) =>
@@ -309,7 +387,9 @@ public sealed class FinanceReviewApplicationTests
             Task.FromResult<CheckoutSession?>(null);
 
         public Task<Guid?> FindSessionTenantByExternalCheckoutAsync(Guid providerAccountId, string externalCheckoutId, CancellationToken cancellationToken) =>
-            Task.FromResult<Guid?>(session.TenantId);
+            Task.FromResult(SessionTenantsByExternalCheckout.TryGetValue((providerAccountId, externalCheckoutId), out var tenant)
+                ? tenant
+                : session.TenantId);
 
         public Task AddCheckoutSessionAsync(CheckoutSession newSession, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task UpdateCheckoutSessionAsync(CheckoutSession updated, CancellationToken cancellationToken) => Task.CompletedTask;
@@ -328,6 +408,9 @@ public sealed class FinanceReviewApplicationTests
 
         public Task<Purchase?> GetPurchaseByIdAsync(Guid purchaseId, CancellationToken cancellationToken) =>
             Task.FromResult<Purchase?>(null);
+
+        public Task<Purchase?> LockPurchaseAsync(Guid purchaseId, CancellationToken cancellationToken) =>
+            GetPurchaseByIdAsync(purchaseId, cancellationToken);
 
         public Task<Purchase?> FindPurchaseByMovementAsync(Guid movementId, CancellationToken cancellationToken) =>
             Task.FromResult<Purchase?>(null);

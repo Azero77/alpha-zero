@@ -18,13 +18,22 @@ public interface IPriceRepository
     Task UpdateAsync(Price price, CancellationToken cancellationToken);
 }
 
+public sealed record PriceDto(
+    Guid PriceId,
+    Guid TenantId,
+    Guid ProductId,
+    decimal Amount,
+    string Currency,
+    bool IsActive,
+    DateTime CreatedAt);
+
 public sealed record CreatePrice(Guid TenantId, Guid ProductId, decimal Amount, string Currency, Guid CreatedByUserId)
-    : ICommand<Price>, ITransactionalCommand;
+    : ICommand<PriceDto>, ITransactionalCommand;
 
 public sealed class CreatePriceHandler(IPriceRepository prices, IClock clock)
-    : IRequestHandler<CreatePrice, ErrorOr<Price>>
+    : IRequestHandler<CreatePrice, ErrorOr<PriceDto>>
 {
-    public async Task<ErrorOr<Price>> Handle(CreatePrice request, CancellationToken cancellationToken)
+    public async Task<ErrorOr<PriceDto>> Handle(CreatePrice request, CancellationToken cancellationToken)
     {
         if (!await prices.ProductExistsAsync(request.TenantId, request.ProductId, cancellationToken))
             return Error.NotFound("Product.NotFound", "Product does not exist in this Academy.");
@@ -36,7 +45,8 @@ public sealed class CreatePriceHandler(IPriceRepository prices, IClock clock)
             request.CreatedByUserId, clock.Now);
         if (price.IsError) return price.Errors;
         await prices.AddAsync(price.Value, cancellationToken);
-        return price.Value;
+        var p = price.Value;
+        return new PriceDto(p.Id, p.TenantId, p.ProductId, p.Amount.Amount, p.Amount.Currency, p.IsActive, p.CreatedAt);
     }
 }
 

@@ -33,6 +33,8 @@ public sealed record ProviderTransaction(
         if (amount.Amount <= 0 || fee.Amount < 0 || amount.Currency != fee.Currency)
             return Error.Validation("ProviderTransaction.Amount", "Movement amount and non-negative fee must use one currency.");
         return new ProviderTransaction(id, providerAccountId, webhookEventId, externalTransactionId,
-            externalPaymentId, externalObjectId, type, direction, amount, fee, occurredAt, recordedAt);
+            externalPaymentId, externalObjectId, type, direction, amount, fee,
+            PaymentTimestamps.NormalizeUtc(occurredAt),
+            PaymentTimestamps.NormalizeUtc(recordedAt));
     }
 }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AlphaZero.Modules.Payments.Application;
 using AlphaZero.Modules.Payments.Application.Reconciliation;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Shared.Domain;
 using Microsoft.Extensions.Hosting;
@@ -60,7 +61,7 @@ public sealed class ShamCashSyncWorker(
         if (targets.Count == 0)
             return;
 
-        var utcNow = EnsureUtc(clock.Now);
+        var utcNow = PaymentTimestamps.NormalizeUtc(clock.Now);
 
         foreach (var accountId in targets)
         {
@@ -79,9 +80,9 @@ public sealed class ShamCashSyncWorker(
             if (dueDaily)
             {
                 var ledgerRun = await paymentsModule.Send(
-                    new RunProviderReconciliation(accountId, ReconciliationRunKind.LedgerVsProvider, "ShamCashSyncWorker"),
+                    new RunProviderReconciliation(accountId, nameof(ReconciliationRunKind.LedgerVsProvider), "ShamCashSyncWorker"),
                     cancellationToken);
-                if (!ledgerRun.IsError)
+                if (!ledgerRun.IsError && ledgerRun.Value.All(r => r.Status == nameof(ReconciliationRunStatus.Completed)))
                 {
                     _lastDailyRunUtc[accountId] = utcNow;
                     _lastStaleCheckUtc[accountId] = utcNow;
@@ -89,7 +90,7 @@ public sealed class ShamCashSyncWorker(
                 }
 
                 await paymentsModule.Send(
-                    new RunProviderReconciliation(accountId, ReconciliationRunKind.ProviderHealth, "ShamCashSyncWorker"),
+                    new RunProviderReconciliation(accountId, nameof(ReconciliationRunKind.ProviderHealth), "ShamCashSyncWorker"),
                     cancellationToken);
                 continue;
             }
@@ -111,9 +112,4 @@ public sealed class ShamCashSyncWorker(
                 _lastHealthProbeUtc[accountId] = utcNow;
         }
     }
-
-    private static DateTime EnsureUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
 }

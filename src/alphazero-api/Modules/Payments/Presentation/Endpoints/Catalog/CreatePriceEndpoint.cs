@@ -61,11 +61,11 @@ public sealed class CreatePriceEndpoint(PaymentsModule module, ITenantProvider t
 
         var price = result.Value;
         await Send.ResponseAsync(new PriceResponse(
-            price.Id,
+            price.PriceId,
             price.TenantId,
             price.ProductId,
-            price.Amount.Amount,
-            price.Amount.Currency,
+            price.Amount,
+            price.Currency,
             price.IsActive,
             price.CreatedAt), StatusCodes.Status201Created, ct);
     }

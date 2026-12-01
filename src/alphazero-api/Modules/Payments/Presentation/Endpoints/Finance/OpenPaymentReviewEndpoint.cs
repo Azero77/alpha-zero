@@ -1,9 +1,7 @@
 using AlphaZero.Modules.Payments.Application.Finance;
-using AlphaZero.Modules.Payments.Domain.Finance;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -57,17 +55,10 @@ public sealed class OpenPaymentReviewEndpoint(PaymentsModule module)
             return;
         }
 
-        if (!Enum.TryParse<PaymentReviewCaseType>(req.Type?.Trim(), ignoreCase: true, out var caseType))
-        {
-            await this.SendErrorResponseAsync(
-                [Error.Validation("PaymentReviewCase.Type", "Invalid PaymentReviewCase type.")], ct);
-            return;
-        }
-
         var normalizedCurrency = (req.Currency ?? string.Empty).Trim().ToUpperInvariant();
         var result = await module.Send(new OpenPaymentReview(
             scope.Value,
-            caseType,
+            req.Type ?? string.Empty,
             req.ProviderAccountId,
             req.ProviderTransactionId,
             req.CheckoutSessionId,
@@ -90,6 +81,6 @@ public sealed class OpenPaymentReviewEndpoint(PaymentsModule module)
             return;
         }
 
-        await Send.ResponseAsync(result.Value.ToDto(), StatusCodes.Status201Created, ct);
+        await Send.ResponseAsync(result.Value, StatusCodes.Status201Created, ct);
     }
 }

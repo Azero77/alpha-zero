@@ -65,12 +65,32 @@ public interface ICheckoutProvider
         CancellationToken cancellationToken);
 }
 
-public sealed record CreateCheckoutSessionResult(CheckoutSession Session, HostedCheckoutResult Hosted);
+public sealed record PaymentMethodDto(
+    Guid ProviderCurrencyRouteId,
+    string ProviderName,
+    string IntegrationCurrency,
+    string SettlementCurrency,
+    string PresentmentMode);
+
+public sealed record CheckoutSessionDto(
+    Guid Id,
+    Guid TenantId,
+    Guid UserId,
+    Guid ProductId,
+    Guid PriceId,
+    Guid ProviderCurrencyRouteId,
+    string Status,
+    string? ExternalCheckoutId,
+    DateTime CreatedAt,
+    DateTime? CompletedAt,
+    DateTime? ExpiredAt);
+
+public sealed record CreateCheckoutSessionResult(CheckoutSessionDto Session, HostedCheckoutResult Hosted);
 
 public sealed record CreateCheckoutSession(Guid TenantId, Guid UserId, Guid ProductId, Guid PriceId,
     Guid ProviderCurrencyRouteId) : ICommand<CreateCheckoutSessionResult>;
 
-public sealed record CheckoutEligibilityResult(IReadOnlyList<PaymentMethod> Methods, bool HasActiveEnrollment);
+public sealed record CheckoutEligibilityResult(IReadOnlyList<PaymentMethodDto> Methods, bool HasActiveEnrollment);
 
 public sealed record GetAvailableCheckoutMethods(Guid TenantId, Guid UserId, Guid ProductId, Guid PriceId)
     : IQuery<CheckoutEligibilityResult>;
@@ -94,7 +114,17 @@ public sealed class GetAvailableCheckoutMethodsHandler(ICheckoutRepository repos
         var methods = CheckoutEligibilityPolicy.Decide(product, price,
             await repository.GetSettingsAsync(request.TenantId, cancellationToken),
             await repository.GetProviderConfigurationsAsync(cancellationToken), enrollment.Value);
-        return methods.IsError ? methods.Errors : new CheckoutEligibilityResult(methods.Value, enrollment.Value);
+        if (methods.IsError) return methods.Errors;
+
+        var methodDtos = methods.Value
+            .Select(m => new PaymentMethodDto(
+                m.ProviderCurrencyRouteId,
+                m.ProviderName,
+                m.IntegrationCurrency,
+                m.SettlementCurrency,
+                m.PresentmentMode.ToString()))
+            .ToArray();
+        return new CheckoutEligibilityResult(methodDtos, enrollment.Value);
     }
 }
 
@@ -116,11 +146,13 @@ public sealed class CreateCheckoutSessionHandler(ISender sender, IProviderCapabi
 
         var providerName = ProviderName.Create(selectedMethod.ProviderName);
         if (providerName.IsError) return providerName.Errors;
+        if (!Enum.TryParse<PresentmentMode>(selectedMethod.PresentmentMode, out var presentmentMode))
+            return Error.Conflict("Checkout.RouteUnavailable", "Selected route has an unsupported presentment mode.");
 
         var checkoutProvider = capabilities.ResolveCheckoutProvider(providerName.Value);
         if (checkoutProvider.IsError) return checkoutProvider.Errors;
         if (!capabilities.SupportsCurrencyRoute(providerName.Value, selectedMethod.IntegrationCurrency,
-                selectedMethod.SettlementCurrency, selectedMethod.PresentmentMode))
+                selectedMethod.SettlementCurrency, presentmentMode))
             return Error.Conflict("Checkout.CapabilityUnavailable",
                 "Selected route is not supported by the registered provider capability.");
 
@@ -164,7 +196,20 @@ public sealed class CreateCheckoutSessionHandler(ISender sender, IProviderCapabi
             cancellationToken);
         if (stamped.IsError) return stamped.Errors;
 
-        return new CreateCheckoutSessionResult(stamped.Value, activeHosted);
+        var s = stamped.Value;
+        var sessionDto = new CheckoutSessionDto(
+            s.Id,
+            s.TenantId,
+            s.UserId,
+            s.ProductId,
+            s.PriceId,
+            s.ProviderCurrencyRouteId,
+            s.Status.ToString(),
+            s.ExternalCheckoutId,
+            s.CreatedAt,
+            s.CompletedAt,
+            s.ExpiredAt);
+        return new CreateCheckoutSessionResult(sessionDto, activeHosted);
     }
 
     private static bool IsDefinitiveContractRejection(IReadOnlyList<Error> errors) =>
@@ -201,7 +246,7 @@ public sealed record CheckoutIntent(
 
 /// <summary>Internal transactional phase; origins must call CreateCheckoutSession instead.</summary>
 public sealed record CreateCheckoutIntent(Guid TenantId, Guid UserId, Guid ProductId, Guid PriceId,
-    Guid ProviderCurrencyRouteId, IReadOnlyList<PaymentMethod> EligibleMethods)
+    Guid ProviderCurrencyRouteId, IReadOnlyList<PaymentMethodDto> EligibleMethods)
     : ICommand<CheckoutIntent>, ITransactionalCommand;
 
 public sealed class CreateCheckoutIntentHandler(ICheckoutRepository repository, IClock clock)

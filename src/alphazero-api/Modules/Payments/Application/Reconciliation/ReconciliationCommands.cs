@@ -1,5 +1,8 @@
+using System.Text.Json;
+using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Settings;
+using AlphaZero.Modules.Payments.Application.Webhooks;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Shared.Application;
@@ -11,7 +14,7 @@ namespace AlphaZero.Modules.Payments.Application.Reconciliation;
 
 public sealed record RunProviderReconciliation(
     Guid? ProviderAccountId,
-    ReconciliationRunKind Kind,
+    string? Kind,
     string TriggeredBy) : ICommand<IReadOnlyList<ReconciliationRunDto>>;
 
 public sealed class RunProviderReconciliationHandler(
@@ -24,6 +27,13 @@ public sealed class RunProviderReconciliationHandler(
         RunProviderReconciliation request,
         CancellationToken cancellationToken)
     {
+        var kind = ReconciliationRunKind.LedgerVsProvider;
+        if (!string.IsNullOrWhiteSpace(request.Kind)
+            && !Enum.TryParse(request.Kind.Trim(), ignoreCase: true, out kind))
+        {
+            return Error.Validation("Reconciliation.Kind", "Unsupported reconciliation run kind.");
+        }
+
         var targets = await store.ListActiveOrDegradedAccountsAsync(
             providerName: null,
             request.ProviderAccountId,
@@ -53,14 +63,14 @@ public sealed class RunProviderReconciliationHandler(
 
             var runId = Guid.CreateVersion7();
             var started = await sender.Send(
-                new StartReconciliationRun(runId, target.ProviderAccountId, request.Kind, request.TriggeredBy),
+                new StartReconciliationRun(runId, target.ProviderAccountId, kind, request.TriggeredBy),
                 cancellationToken);
             if (started.IsError)
                 return started.Errors;
 
             var outcome = await reconciler.Value.ReconcileAsync(
                 target.ProviderAccountId,
-                request.Kind,
+                kind,
                 cancellationToken);
 
             if (outcome.IsError)
@@ -89,20 +99,160 @@ public sealed class RunProviderReconciliationHandler(
                 continue;
             }
 
+            var result = outcome.Value;
+            var findings = new List<NewReconciliationFinding>(result.Findings);
+            var status = result.Status;
+            var appliedCount = 0;
+            var duplicateCount = 0;
+            var capturedPayments = 0;
+            var unappliedPayments = 0;
+            var expiredSessions = 0;
+
+            if (result.DiscoveredActions.Count > 0)
+            {
+                var applyResult = await sender.Send(
+                    new ApplyNormalizedProviderActions(result.DiscoveredActions),
+                    cancellationToken);
+                if (applyResult.IsError)
+                {
+                    status = ReconciliationRunStatus.Failed;
+                    findings.Add(new NewReconciliationFinding(
+                        ReconciliationFindingSeverity.Warning,
+                        "TransactionIngestionFailed",
+                        target.ProviderAccountId,
+                        string.Join("; ", applyResult.Errors.Select(e => $"{e.Code}: {e.Description}"))));
+                }
+                else
+                {
+                    appliedCount = applyResult.Value.AppliedCount;
+                    duplicateCount = applyResult.Value.DuplicateCount;
+                    capturedPayments = result.DiscoveredActions.Count(a => a is NormalizedWebhookAction.ExactCapture);
+                    unappliedPayments = result.DiscoveredActions.Count(a => a is NormalizedWebhookAction.UnappliedReceipt);
+                }
+            }
+
+            foreach (var sessionId in result.StaleExpiredSessionIds)
+            {
+                var expireResult = await sender.Send(new ExpireCheckoutSession(sessionId), cancellationToken);
+                if (expireResult.IsError)
+                {
+                    findings.Add(new NewReconciliationFinding(
+                        ReconciliationFindingSeverity.Warning,
+                        "StaleSessionExpireFailed",
+                        sessionId,
+                        string.Join("; ", expireResult.Errors.Select(e => e.Description))));
+                }
+                else
+                {
+                    expiredSessions++;
+                }
+            }
+
+            if (result.ObservedBalances is { } observedBalances)
+            {
+                var ledgerBalances = await store.GetLedgerProviderAssetBalancesAsync(
+                    target.ProviderAccountId,
+                    cancellationToken);
+                findings.AddRange(ReconciliationBalanceDriftHelper.Evaluate(
+                    target.ProviderAccountId,
+                    ledgerBalances,
+                    observedBalances));
+            }
+
+            var hasCritical = findings.Any(f => f.Severity == ReconciliationFindingSeverity.Critical);
+            var accountHealthy = result.AccountHealthy && !hasCritical;
+
+            var countsJson = kind == ReconciliationRunKind.ProviderHealth
+                ? JsonSerializer.Serialize(new
+                {
+                    accountHealthy,
+                    findingsCount = findings.Count
+                })
+                : BuildLedgerCountsJson(
+                    status,
+                    result.SyncedUntilUtc,
+                    result.TransactionsChecked,
+                    appliedCount,
+                    duplicateCount,
+                    result.StaleInvoicesChecked,
+                    expiredSessions,
+                    capturedPayments,
+                    unappliedPayments,
+                    result.BalancesChecked,
+                    findings.Count);
+
             var completedRun = await sender.Send(
                 new FinishReconciliationRun(
                     runId,
-                    outcome.Value.Status,
-                    outcome.Value.CountsJson,
-                    outcome.Value.Findings),
+                    status,
+                    countsJson,
+                    findings),
                 cancellationToken);
             if (completedRun.IsError)
                 return completedRun.Errors;
+
+            if (hasCritical || result.HealthAction == ProviderAccountHealthAction.AutoDegrade)
+            {
+                await sender.Send(new AutoDegradeProviderAccount(
+                    target.ProviderAccountId,
+                    [],
+                    kind,
+                    request.TriggeredBy), cancellationToken);
+            }
+            else if (result.HealthAction == ProviderAccountHealthAction.TryRecover && status == ReconciliationRunStatus.Completed)
+            {
+                await sender.Send(new TryRecoverProviderAccount(target.ProviderAccountId), cancellationToken);
+            }
 
             runs.Add(completedRun.Value);
         }
 
         return runs;
+    }
+
+    private static string BuildLedgerCountsJson(
+        ReconciliationRunStatus status,
+        DateTime? syncedUntilUtc,
+        int transactionsChecked,
+        int appliedCount,
+        int duplicateCount,
+        int staleInvoicesChecked,
+        int expiredSessions,
+        int capturedPayments,
+        int unappliedPayments,
+        bool balancesChecked,
+        int findingsCount)
+    {
+        if (status == ReconciliationRunStatus.Completed && syncedUntilUtc is { } syncedUntil)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                syncedUntil = syncedUntil.ToString("O"),
+                transactionsChecked,
+                appliedCount,
+                duplicateCount,
+                staleInvoicesChecked,
+                expiredSessions,
+                capturedPayments,
+                unappliedPayments,
+                balancesChecked,
+                findingsCount
+            });
+        }
+
+        return JsonSerializer.Serialize(new
+        {
+            upstreamFailed = true,
+            transactionsChecked,
+            appliedCount,
+            duplicateCount,
+            staleInvoicesChecked,
+            expiredSessions,
+            capturedPayments,
+            unappliedPayments,
+            balancesChecked,
+            findingsCount
+        });
     }
 }
 
@@ -295,18 +445,25 @@ public sealed class TryRecoverProviderAccountHandler(
     }
 }
 
+public sealed record ProviderSyncTickOutcome(
+    DateTime? SyncedUntilUtc,
+    IReadOnlyList<NormalizedWebhookAction> DiscoveredActions,
+    IReadOnlyList<Guid> StaleExpiredSessionIds,
+    IReadOnlyList<NewReconciliationFinding> Findings,
+    IReadOnlyList<ObservedProviderBalance>? ObservedBalances,
+    ProviderAccountHealthAction HealthAction,
+    ReconciliationRunKind AnomalyRunKind,
+    bool RateLimited);
+
 public interface IProviderSyncRunner
 {
     string ProviderName { get; }
-    Task<ErrorOr<DateTime?>> SyncTransactionsTickAsync(
+    Task<ErrorOr<ProviderSyncTickOutcome>> ExecuteSyncTickAsync(
         Guid providerAccountId,
         DateTime? inMemoryWatermarkUtc,
-        CancellationToken cancellationToken);
-    Task<ErrorOr<Success>> CheckStaleInvoicesTickAsync(
-        Guid providerAccountId,
-        CancellationToken cancellationToken);
-    Task<ErrorOr<Success>> ProbeHealthAndBalancesTickAsync(
-        Guid providerAccountId,
+        bool syncTransactions,
+        bool checkStaleInvoices,
+        bool probeHealthAndBalances,
         CancellationToken cancellationToken);
 }
 
@@ -317,7 +474,10 @@ public sealed record ExecuteShamCashSyncTick(
     bool CheckStaleInvoices,
     bool ProbeHealthAndBalances) : ICommand<DateTime?>;
 
-public sealed class ExecuteShamCashSyncTickHandler(IEnumerable<IProviderSyncRunner> runners)
+public sealed class ExecuteShamCashSyncTickHandler(
+    IEnumerable<IProviderSyncRunner> runners,
+    IReconciliationStore store,
+    ISender sender)
     : IRequestHandler<ExecuteShamCashSyncTick, ErrorOr<DateTime?>>
 {
     public async Task<ErrorOr<DateTime?>> Handle(
@@ -328,35 +488,127 @@ public sealed class ExecuteShamCashSyncTickHandler(IEnumerable<IProviderSyncRunn
         if (runner is null)
             return Error.NotFound("Payments.ProviderCapabilityUnavailable", "ShamCash sync runner is not registered.");
 
-        var updatedWatermark = request.TransactionsWatermarkUtc;
+        var tickResult = await runner.ExecuteSyncTickAsync(
+            request.ProviderAccountId,
+            request.TransactionsWatermarkUtc,
+            request.SyncTransactions,
+            request.CheckStaleInvoices,
+            request.ProbeHealthAndBalances,
+            cancellationToken);
 
-        if (request.SyncTransactions)
+        if (tickResult.IsError)
+            return tickResult.Errors;
+
+        var tick = tickResult.Value;
+        var findings = new List<NewReconciliationFinding>(tick.Findings);
+
+        if (tick.DiscoveredActions.Count > 0)
         {
-            var txResult = await runner.SyncTransactionsTickAsync(
-                request.ProviderAccountId,
-                updatedWatermark,
+            var applyResult = await sender.Send(
+                new ApplyNormalizedProviderActions(tick.DiscoveredActions),
                 cancellationToken);
-            if (txResult.IsError)
-                return txResult.Errors;
-            if (txResult.Value is { } newWatermark)
-                updatedWatermark = newWatermark;
+            if (applyResult.IsError)
+            {
+                findings.Add(new NewReconciliationFinding(
+                    ReconciliationFindingSeverity.Warning,
+                    "TransactionIngestionFailed",
+                    request.ProviderAccountId,
+                    string.Join("; ", applyResult.Errors.Select(e => $"{e.Code}: {e.Description}"))));
+            }
         }
 
-        if (request.CheckStaleInvoices)
+        foreach (var sessionId in tick.StaleExpiredSessionIds)
         {
-            var staleResult = await runner.CheckStaleInvoicesTickAsync(request.ProviderAccountId, cancellationToken);
-            if (staleResult.IsError)
-                return staleResult.Errors;
+            var expireResult = await sender.Send(new ExpireCheckoutSession(sessionId), cancellationToken);
+            if (expireResult.IsError)
+            {
+                findings.Add(new NewReconciliationFinding(
+                    ReconciliationFindingSeverity.Warning,
+                    "StaleSessionExpireFailed",
+                    sessionId,
+                    string.Join("; ", expireResult.Errors.Select(e => e.Description))));
+            }
         }
 
-        if (request.ProbeHealthAndBalances)
+        if (tick.ObservedBalances is { } observedBalances)
         {
-            var probeResult = await runner.ProbeHealthAndBalancesTickAsync(request.ProviderAccountId, cancellationToken);
-            if (probeResult.IsError)
-                return probeResult.Errors;
+            var ledgerBalances = await store.GetLedgerProviderAssetBalancesAsync(
+                request.ProviderAccountId,
+                cancellationToken);
+            findings.AddRange(ReconciliationBalanceDriftHelper.Evaluate(
+                request.ProviderAccountId,
+                ledgerBalances,
+                observedBalances));
         }
 
-        return updatedWatermark;
+        var hasCritical = findings.Any(f => f.Severity == ReconciliationFindingSeverity.Critical);
+        if (hasCritical)
+        {
+            await sender.Send(new AutoDegradeProviderAccount(
+                request.ProviderAccountId,
+                findings,
+                tick.AnomalyRunKind,
+                "ShamCashSyncWorker"), cancellationToken);
+        }
+        else if (findings.Count > 0)
+        {
+            await sender.Send(new RecordReconciliationAnomaly(
+                request.ProviderAccountId,
+                tick.AnomalyRunKind,
+                "ShamCashSyncWorker",
+                findings), cancellationToken);
+        }
+        else if (!tick.RateLimited && tick.HealthAction == ProviderAccountHealthAction.TryRecover)
+        {
+            await sender.Send(new TryRecoverProviderAccount(request.ProviderAccountId), cancellationToken);
+        }
+
+        return tick.SyncedUntilUtc ?? request.TransactionsWatermarkUtc;
+    }
+}
+
+internal static class ReconciliationBalanceDriftHelper
+{
+    public static IReadOnlyList<NewReconciliationFinding> Evaluate(
+        Guid providerAccountId,
+        IReadOnlyDictionary<string, decimal> ledgerBalances,
+        IReadOnlyList<ObservedProviderBalance> observedBalances)
+    {
+        var providerItems = observedBalances
+            .Where(b => !string.IsNullOrWhiteSpace(b.Currency))
+            .GroupBy(b => b.Currency.ToUpperInvariant(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        var currencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var c in ledgerBalances.Keys)
+            currencies.Add(c.ToUpperInvariant());
+        foreach (var c in providerItems.Keys)
+            currencies.Add(c.ToUpperInvariant());
+
+        var findings = new List<NewReconciliationFinding>();
+        foreach (var currency in currencies)
+        {
+            var ledgerBalance = ledgerBalances.TryGetValue(currency, out var lb) ? lb : 0m;
+            var hasProviderItem = providerItems.TryGetValue(currency, out var item);
+            var available = hasProviderItem ? item!.Available : 0m;
+            var blocked = hasProviderItem ? item!.Blocked : 0m;
+
+            var drift = ShamCashHealthEvaluator.EvaluateBalanceDrift(
+                currency,
+                ledgerBalance,
+                available,
+                blocked);
+            if (drift is not null)
+            {
+                findings.Add(new NewReconciliationFinding(
+                    drift.Severity,
+                    drift.Kind,
+                    providerAccountId,
+                    drift.Detail));
+            }
+        }
+
+        return findings;
     }
 }
 

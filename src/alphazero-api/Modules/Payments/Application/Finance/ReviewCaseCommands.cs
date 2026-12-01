@@ -2,6 +2,7 @@ using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Aftercare;
 using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Ledger;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Aftercare;
 using AlphaZero.Modules.Payments.Domain.Catalog;
 using AlphaZero.Modules.Payments.Domain.Checkout;
@@ -20,7 +21,7 @@ namespace AlphaZero.Modules.Payments.Application.Finance;
 
 public sealed record OpenPaymentReview(
     Guid? TenantId,
-    PaymentReviewCaseType Type,
+    string Type,
     Guid ProviderAccountId,
     Guid? ProviderTransactionId,
     Guid? CheckoutSessionId,
@@ -35,32 +36,31 @@ public sealed record OpenPaymentReview(
     bool? RevokeAccess,
     Guid OpenedByUserId,
     string? ProviderSupportReference,
-    string EvidenceReference) : ICommand<PaymentReviewCase>;
-
-internal sealed record PersistOpenPaymentReview(
-    OpenPaymentReview Request,
-    Guid? EffectiveTenantId,
-    Money Amount) : ICommand<PaymentReviewCase>, ITransactionalCommand;
+    string EvidenceReference) : ICommand<PaymentReviewCaseDto>, ITransactionalCommand;
 
 public sealed class OpenPaymentReviewHandler(
     IFinanceReviewStore store,
     ICourseAccessReader courseAccess,
-    ISender sender) : IRequestHandler<OpenPaymentReview, ErrorOr<PaymentReviewCase>>
+    IClock clock) : IRequestHandler<OpenPaymentReview, ErrorOr<PaymentReviewCaseDto>>
 {
-    public async Task<ErrorOr<PaymentReviewCase>> Handle(
+    public async Task<ErrorOr<PaymentReviewCaseDto>> Handle(
         OpenPaymentReview request,
         CancellationToken cancellationToken)
     {
+        if (!Enum.TryParse<PaymentReviewCaseType>(request.Type?.Trim(), ignoreCase: true, out var caseType))
+            return Error.Validation("PaymentReviewCase.Type", "Invalid PaymentReviewCase type.");
+
         var amountResult = Money.Create(request.Amount, request.Currency);
         if (amountResult.IsError) return amountResult.Errors;
         var amount = amountResult.Value;
 
-        if (request.Type is PaymentReviewCaseType.ApplyUnappliedFunds or PaymentReviewCaseType.UnappliedReturn)
+        Guid? effectiveTenantId;
+        if (caseType is PaymentReviewCaseType.ApplyUnappliedFunds or PaymentReviewCaseType.UnappliedReturn)
         {
             if (request.ProviderTransactionId is null || request.ProviderTransactionId == Guid.Empty)
                 return Error.Validation("PaymentReview.Movement", "Incoming ProviderTransactionId is required.");
 
-            var movement = await store.GetMovementByIdAsync(request.ProviderTransactionId.Value, cancellationToken);
+            var movement = await store.LockIncomingMovementAsync(request.ProviderTransactionId.Value, cancellationToken);
             if (movement is null)
                 return Error.NotFound("PaymentReview.MovementNotFound", "Incoming Provider Transaction was not found.");
 
@@ -83,12 +83,13 @@ public sealed class OpenPaymentReviewHandler(
                     "An open Payment Review Case already exists for this incoming movement.");
 
             var balance = await store.GetUnappliedBalanceSnapshotAsync(movement.Id, null, cancellationToken);
-            var available = balance.LedgerUnappliedBalance - balance.ApprovedUnresolvedTotal;
-            if (amount.Amount > available)
-                return Error.Conflict("PaymentReview.InsufficientUnappliedBalance",
-                    $"Requested review amount ({amount.Amount}) exceeds available unapplied balance ({available}).");
+            var availability = UnappliedFundsPolicy.Evaluate(
+                balance.LedgerUnappliedBalance,
+                balance.ApprovedUnresolvedTotal,
+                amount.Amount);
+            if (availability.IsError) return availability.Errors;
 
-            if (request.Type == PaymentReviewCaseType.ApplyUnappliedFunds)
+            if (caseType == PaymentReviewCaseType.ApplyUnappliedFunds)
             {
                 if (await store.FindPurchaseByMovementAsync(movement.Id, cancellationToken) is not null)
                     return Error.Conflict("PaymentReview.MovementAlreadyPurchased",
@@ -101,28 +102,42 @@ public sealed class OpenPaymentReviewHandler(
                 var targetCheck = await ValidateApplyTargetAndEnrollmentAsync(request, amount, cancellationToken);
                 if (targetCheck.IsError) return targetCheck.Errors;
 
-                return await sender.Send(new PersistOpenPaymentReview(request, targetCheck.Value, amount), cancellationToken);
+                effectiveTenantId = targetCheck.Value;
             }
-
-            // UnappliedReturn tenant consistency when linked to a known session
-            if (request.TenantId is { } returnTenantId && !string.IsNullOrWhiteSpace(movement.ExternalPaymentId))
+            else
             {
-                var sessionTenant = await store.FindSessionTenantByExternalCheckoutAsync(
-                    movement.ProviderAccountId, movement.ExternalPaymentId, cancellationToken);
-                if (sessionTenant is { } st && st != returnTenantId)
-                    return Error.Forbidden("PaymentReview.TenantMismatch",
-                        "Incoming movement belongs to a different tenant.");
+                if (request.TenantId is { } returnTenantId)
+                {
+                    if (string.IsNullOrWhiteSpace(movement.ExternalPaymentId))
+                    {
+                        return Error.Forbidden("PaymentReview.UnmatchedMovementRequiresPlatformScope",
+                            "Tenant-scoped callers cannot open UnappliedReturn on wholly unmatched movements.");
+                    }
+
+                    var sessionTenant = await store.FindSessionTenantByExternalCheckoutAsync(
+                        movement.ProviderAccountId, movement.ExternalPaymentId, cancellationToken);
+                    if (sessionTenant is null)
+                    {
+                        return Error.Forbidden("PaymentReview.UnmatchedMovementRequiresPlatformScope",
+                            "Tenant-scoped callers cannot open UnappliedReturn on movements without a linked Checkout Session.");
+                    }
+
+                    if (sessionTenant != returnTenantId)
+                    {
+                        return Error.Forbidden("PaymentReview.TenantMismatch",
+                            "Incoming movement belongs to a different tenant.");
+                    }
+                }
+
+                effectiveTenantId = request.TenantId;
             }
-
-            return await sender.Send(new PersistOpenPaymentReview(request, request.TenantId, amount), cancellationToken);
         }
-
-        if (request.Type == PaymentReviewCaseType.ProviderReversal)
+        else if (caseType == PaymentReviewCaseType.ProviderReversal)
         {
             if (request.TenantId is null || request.TenantId == Guid.Empty || request.PurchaseId is null || request.PurchaseId == Guid.Empty)
                 return Error.Validation("PaymentReview.Purchase", "TenantId and PurchaseId are required for ProviderReversal.");
 
-            var purchase = await store.GetPurchaseByIdAsync(request.PurchaseId.Value, cancellationToken);
+            var purchase = await store.LockPurchaseAsync(request.PurchaseId.Value, cancellationToken);
             if (purchase is null)
                 return Error.NotFound("Purchase.NotFound", "Target Purchase was not found.");
 
@@ -137,11 +152,79 @@ public sealed class OpenPaymentReviewHandler(
                 return Error.Conflict("PaymentReview.AmountExceedsPurchase",
                     "ProviderReversal amount cannot exceed Purchase settlement gross.");
 
-            return await sender.Send(new PersistOpenPaymentReview(request, purchase.TenantId, amount), cancellationToken);
+            effectiveTenantId = purchase.TenantId;
+        }
+        else
+        {
+            return Error.Validation("PaymentReview.UnsupportedType",
+                $"Opening PaymentReviewCase of type '{request.Type}' is not supported by this endpoint.");
         }
 
-        return Error.Validation("PaymentReview.UnsupportedType",
-            $"Opening PaymentReviewCase of type '{request.Type}' is not supported by this endpoint.");
+        var caseId = Guid.CreateVersion7();
+        var now = clock.Now;
+
+        ErrorOr<PaymentReviewCase> created = caseType switch
+        {
+            PaymentReviewCaseType.ApplyUnappliedFunds => PaymentReviewCase.OpenApplyUnappliedFunds(
+                caseId,
+                effectiveTenantId,
+                request.ProviderAccountId,
+                request.ProviderTransactionId!.Value,
+                amount,
+                request.CheckoutSessionId,
+                request.TargetUserId,
+                request.TargetProductId,
+                request.TargetPriceId,
+                request.TargetProviderCurrencyRouteId,
+                request.OpenedByUserId,
+                request.ProviderSupportReference,
+                request.EvidenceReference,
+                now),
+            PaymentReviewCaseType.UnappliedReturn => PaymentReviewCase.OpenUnappliedReturn(
+                caseId,
+                effectiveTenantId,
+                request.ProviderAccountId,
+                request.ProviderTransactionId!.Value,
+                amount,
+                request.OpenedByUserId,
+                request.ProviderSupportReference,
+                request.EvidenceReference,
+                now),
+            PaymentReviewCaseType.ProviderReversal => PaymentReviewCase.OpenProviderReversal(
+                caseId,
+                effectiveTenantId!.Value,
+                request.ProviderAccountId,
+                request.PurchaseId!.Value,
+                amount,
+                request.ReasonCode ?? string.Empty,
+                request.RevokeAccess ?? false,
+                request.OpenedByUserId,
+                request.ProviderSupportReference,
+                request.EvidenceReference,
+                now),
+            _ => Error.Validation("PaymentReview.UnsupportedType", "Unsupported PaymentReviewCase type.")
+        };
+
+        if (created.IsError) return created.Errors;
+
+        await store.AddReviewCaseAsync(created.Value, cancellationToken);
+        await store.AddAuditAsync(
+            created.Value.TenantId,
+            created.Value.Id,
+            "PaymentReviewOpened",
+            JsonSerializer.Serialize(new
+            {
+                type = created.Value.Type.ToString(),
+                amount = created.Value.Amount.Amount,
+                currency = created.Value.Amount.Currency,
+                openedByUserId = created.Value.OpenedByUserId,
+                providerTransactionId = created.Value.ProviderTransactionId,
+                evidenceReference = created.Value.EvidenceReference
+            }),
+            now,
+            cancellationToken);
+
+        return created.Value.ToDto();
     }
 
     private async Task<ErrorOr<Guid>> ValidateApplyTargetAndEnrollmentAsync(
@@ -238,122 +321,18 @@ public sealed class OpenPaymentReviewHandler(
     }
 }
 
-internal sealed class PersistOpenPaymentReviewHandler(
-    IFinanceReviewStore store,
-    IClock clock) : IRequestHandler<PersistOpenPaymentReview, ErrorOr<PaymentReviewCase>>
-{
-    public async Task<ErrorOr<PaymentReviewCase>> Handle(
-        PersistOpenPaymentReview command,
-        CancellationToken cancellationToken)
-    {
-        var request = command.Request;
-        if (request.Type is PaymentReviewCaseType.ApplyUnappliedFunds or PaymentReviewCaseType.UnappliedReturn)
-        {
-            var movement = await store.LockIncomingMovementAsync(request.ProviderTransactionId!.Value, cancellationToken);
-            if (movement is null)
-                return Error.NotFound("PaymentReview.MovementNotFound", "Incoming Provider Transaction was not found.");
-
-            if (await store.HasOpenCaseForMovementAsync(movement.Id, cancellationToken))
-                return Error.Conflict("PaymentReview.OpenCaseAlreadyExists",
-                    "An open Payment Review Case already exists for this incoming movement.");
-
-            var balance = await store.GetUnappliedBalanceSnapshotAsync(movement.Id, null, cancellationToken);
-            var available = balance.LedgerUnappliedBalance - balance.ApprovedUnresolvedTotal;
-            if (command.Amount.Amount > available)
-                return Error.Conflict("PaymentReview.InsufficientUnappliedBalance",
-                    $"Requested review amount ({command.Amount.Amount}) exceeds available unapplied balance ({available}).");
-
-            if (request.Type == PaymentReviewCaseType.ApplyUnappliedFunds)
-            {
-                if (await store.FindPurchaseByMovementAsync(movement.Id, cancellationToken) is not null)
-                    return Error.Conflict("PaymentReview.MovementAlreadyPurchased",
-                        "This incoming movement has already funded a Purchase.");
-                if (await store.HasApprovedOrResolvedApplyCaseForMovementAsync(movement.Id, cancellationToken))
-                    return Error.Conflict("PaymentReview.ApplyCaseAlreadyExists",
-                        "An ApplyUnappliedFunds case is already approved or resolved for this movement.");
-            }
-        }
-
-        var caseId = Guid.CreateVersion7();
-        var now = clock.Now;
-
-        ErrorOr<PaymentReviewCase> created = request.Type switch
-        {
-            PaymentReviewCaseType.ApplyUnappliedFunds => PaymentReviewCase.OpenApplyUnappliedFunds(
-                caseId,
-                command.EffectiveTenantId,
-                request.ProviderAccountId,
-                request.ProviderTransactionId!.Value,
-                command.Amount,
-                request.CheckoutSessionId,
-                request.TargetUserId,
-                request.TargetProductId,
-                request.TargetPriceId,
-                request.TargetProviderCurrencyRouteId,
-                request.OpenedByUserId,
-                request.ProviderSupportReference,
-                request.EvidenceReference,
-                now),
-            PaymentReviewCaseType.UnappliedReturn => PaymentReviewCase.OpenUnappliedReturn(
-                caseId,
-                command.EffectiveTenantId,
-                request.ProviderAccountId,
-                request.ProviderTransactionId!.Value,
-                command.Amount,
-                request.OpenedByUserId,
-                request.ProviderSupportReference,
-                request.EvidenceReference,
-                now),
-            PaymentReviewCaseType.ProviderReversal => PaymentReviewCase.OpenProviderReversal(
-                caseId,
-                command.EffectiveTenantId!.Value,
-                request.ProviderAccountId,
-                request.PurchaseId!.Value,
-                command.Amount,
-                request.ReasonCode ?? string.Empty,
-                request.RevokeAccess ?? false,
-                request.OpenedByUserId,
-                request.ProviderSupportReference,
-                request.EvidenceReference,
-                now),
-            _ => Error.Validation("PaymentReview.UnsupportedType", "Unsupported PaymentReviewCase type.")
-        };
-
-        if (created.IsError) return created.Errors;
-
-        await store.AddReviewCaseAsync(created.Value, cancellationToken);
-        await store.AddAuditAsync(
-            created.Value.TenantId,
-            created.Value.Id,
-            "PaymentReviewOpened",
-            JsonSerializer.Serialize(new
-            {
-                type = created.Value.Type.ToString(),
-                amount = created.Value.Amount.Amount,
-                currency = created.Value.Amount.Currency,
-                openedByUserId = created.Value.OpenedByUserId,
-                providerTransactionId = created.Value.ProviderTransactionId,
-                evidenceReference = created.Value.EvidenceReference
-            }),
-            now,
-            cancellationToken);
-
-        return created.Value;
-    }
-}
-
 public sealed record DecidePaymentReview(
     Guid CaseId,
     bool Approve,
     Guid DecidedByUserId,
-    string? Notes = null) : ICommand<PaymentReviewCase>, ITransactionalCommand;
+    string? Notes = null) : ICommand<PaymentReviewCaseDto>, ITransactionalCommand;
 
 public sealed class DecidePaymentReviewHandler(
     IFinanceReviewStore store,
     IAftercareStore aftercareStore,
-    IClock clock) : IRequestHandler<DecidePaymentReview, ErrorOr<PaymentReviewCase>>
+    IClock clock) : IRequestHandler<DecidePaymentReview, ErrorOr<PaymentReviewCaseDto>>
 {
-    public async Task<ErrorOr<PaymentReviewCase>> Handle(
+    public async Task<ErrorOr<PaymentReviewCaseDto>> Handle(
         DecidePaymentReview request,
         CancellationToken cancellationToken)
     {
@@ -391,10 +370,11 @@ public sealed class DecidePaymentReviewHandler(
 
             var balance = await store.GetUnappliedBalanceSnapshotAsync(
                 movement.Id, excludeCaseId: reviewCase.Id, cancellationToken);
-            var available = balance.LedgerUnappliedBalance - balance.ApprovedUnresolvedTotal;
-            if (reviewCase.Amount.Amount > available)
-                return Error.Conflict("PaymentReview.InsufficientUnappliedBalance",
-                    $"Approved amount ({reviewCase.Amount.Amount}) exceeds remaining unapplied balance ({available}).");
+            var availability = UnappliedFundsPolicy.Evaluate(
+                balance.LedgerUnappliedBalance,
+                balance.ApprovedUnresolvedTotal,
+                reviewCase.Amount.Amount);
+            if (availability.IsError) return availability.Errors;
         }
         else if (request.Approve && reviewCase.Type == PaymentReviewCaseType.ProviderReversal)
         {
@@ -482,8 +462,36 @@ public sealed class DecidePaymentReviewHandler(
             now,
             cancellationToken);
 
-        return reviewCase;
+        return reviewCase.ToDto();
     }
+}
+
+internal static class PaymentReviewCaseDtoMappers
+{
+    public static PaymentReviewCaseDto ToDto(this PaymentReviewCase reviewCase) => new(
+        reviewCase.Id,
+        reviewCase.TenantId,
+        reviewCase.ProviderAccountId,
+        reviewCase.PayableAccountId,
+        reviewCase.CheckoutSessionId,
+        reviewCase.TargetUserId,
+        reviewCase.TargetProductId,
+        reviewCase.TargetPriceId,
+        reviewCase.TargetProviderCurrencyRouteId,
+        reviewCase.PurchaseId,
+        reviewCase.ProviderTransactionId,
+        reviewCase.ResolutionProviderTransactionId,
+        reviewCase.Amount.Amount,
+        reviewCase.Amount.Currency,
+        reviewCase.Type.ToString(),
+        reviewCase.Status.ToString(),
+        reviewCase.OpenedByUserId,
+        reviewCase.ApprovedByUserId,
+        reviewCase.ProviderSupportReference,
+        reviewCase.EvidenceReference,
+        reviewCase.Resolution,
+        reviewCase.CreatedAt,
+        reviewCase.ResolvedAt);
 }
 
 public sealed record ApplyUnappliedFundsResult(
@@ -610,10 +618,12 @@ internal sealed class PersistApplyUnappliedFundsHandler(
                 "Incoming Provider Transaction has already funded a Purchase.");
 
         var balance = await store.GetUnappliedBalanceSnapshotAsync(movement.Id, excludeCaseId: reviewCase.Id, cancellationToken);
-        var available = balance.LedgerUnappliedBalance - balance.ApprovedUnresolvedTotal;
-        if (reviewCase.Amount.Amount > available)
-            return Error.Conflict("ApplyUnappliedFunds.InsufficientUnappliedBalance",
-                $"Approved amount ({reviewCase.Amount.Amount}) exceeds remaining unapplied balance ({available}).");
+        var availability = UnappliedFundsPolicy.Evaluate(
+            balance.LedgerUnappliedBalance,
+            balance.ApprovedUnresolvedTotal,
+            reviewCase.Amount.Amount,
+            "ApplyUnappliedFunds.InsufficientUnappliedBalance");
+        if (availability.IsError) return availability.Errors;
 
         var now = clock.Now;
         CheckoutSession session;
@@ -842,10 +852,12 @@ public sealed class ReturnUnappliedFundsHandler(
 
         var balance = await store.GetUnappliedBalanceSnapshotAsync(
             incomingMovement.Id, excludeCaseId: reviewCase.Id, cancellationToken);
-        var available = balance.LedgerUnappliedBalance - balance.ApprovedUnresolvedTotal;
-        if (reviewCase.Amount.Amount > available)
-            return Error.Conflict("UnappliedReturn.InsufficientUnappliedBalance",
-                $"Return amount ({reviewCase.Amount.Amount}) exceeds remaining unapplied balance ({available}).");
+        var availability = UnappliedFundsPolicy.Evaluate(
+            balance.LedgerUnappliedBalance,
+            balance.ApprovedUnresolvedTotal,
+            reviewCase.Amount.Amount,
+            "UnappliedReturn.InsufficientUnappliedBalance");
+        if (availability.IsError) return availability.Errors;
 
         await store.LockMovementIdentityAsync(reviewCase.ProviderAccountId, normalizedExternalTxId, cancellationToken);
         var existingMovement = await store.FindMovementByExternalIdAsync(
@@ -882,7 +894,7 @@ public sealed class ReturnUnappliedFundsHandler(
             var zeroFee = Money.Create(0m, reviewCase.Amount.Currency, allowZero: true);
             if (zeroFee.IsError) return zeroFee.Errors;
 
-            var occurredAtUtc = NormalizeUtc(request.OccurredAt);
+            var occurredAtUtc = PaymentTimestamps.NormalizeUtc(request.OccurredAt);
             var recorded = ProviderTransaction.Record(
                 Guid.CreateVersion7(),
                 reviewCase.ProviderAccountId,
@@ -900,6 +912,8 @@ public sealed class ReturnUnappliedFundsHandler(
 
             outgoingMovement = recorded.Value;
             await store.AddMovementAsync(outgoingMovement, cancellationToken);
+            // Flush movement before ExecuteUpdateAsync sets ReviewCase FK to ProviderTransactions.
+            await store.FlushPendingRowsAsync(cancellationToken);
         }
 
         var resolutionText = string.IsNullOrWhiteSpace(request.Resolution)
@@ -956,13 +970,5 @@ public sealed class ReturnUnappliedFundsHandler(
             cancellationToken);
 
         return new ReturnUnappliedFundsResult(reviewCase.Id, outgoingMovement.Id, ledgerEntryId, IsDuplicate: false);
-    }
-
-    private static DateTime NormalizeUtc(DateTime timestamp)
-    {
-        var utc = timestamp.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(timestamp, DateTimeKind.Utc)
-            : timestamp.ToUniversalTime();
-        return new DateTime(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMicrosecond), DateTimeKind.Utc);
     }
 }

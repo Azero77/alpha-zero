@@ -1,10 +1,8 @@
 using AlphaZero.Modules.Payments.Application.Queries;
 using AlphaZero.Modules.Payments.Application.Settings;
-using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -28,20 +26,13 @@ public sealed class SetProviderAccountStatusEndpoint(PaymentsModule module)
 
     public override async Task HandleAsync(SetProviderAccountStatusRequest req, CancellationToken ct)
     {
-        if (!Enum.TryParse<ProviderAccountStatus>(req.Status, ignoreCase: true, out var status))
-        {
-            await this.SendErrorResponseAsync(
-                [Error.Validation("ProviderAccount.Status", "Status must be Active, Degraded, or Disabled.")], ct);
-            return;
-        }
-
-        var result = await module.Send(new SetProviderAccountStatus(req.Id, status), ct);
+        var result = await module.Send(new SetProviderAccountStatus(req.Id, req.Status), ct);
         if (result.IsError)
         {
             await this.SendErrorResponseAsync(result.Errors, ct);
             return;
         }
 
-        await Send.OkAsync(result.Value.ToDto(), ct);
+        await Send.OkAsync(result.Value, ct);
     }
 }

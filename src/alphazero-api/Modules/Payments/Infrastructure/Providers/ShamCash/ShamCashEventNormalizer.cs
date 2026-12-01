@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Webhooks;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Finance;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Shared.Domain;
@@ -616,16 +617,8 @@ public sealed class ShamCashEventNormalizer(
     }
 
     private static DateTime NormalizeUtc(DateTimeOffset timestamp) =>
-        TruncateToMicroseconds(timestamp.UtcDateTime);
+        PaymentTimestamps.NormalizeUtc(timestamp);
 
-    private static DateTime NormalizeUtc(DateTime timestamp)
-    {
-        var utc = timestamp.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(timestamp, DateTimeKind.Utc)
-            : timestamp.ToUniversalTime();
-        return TruncateToMicroseconds(utc);
-    }
-
-    private static DateTime TruncateToMicroseconds(DateTime utc) =>
-        new(utc.Ticks - (utc.Ticks % TimeSpan.TicksPerMicrosecond), DateTimeKind.Utc);
+    private static DateTime NormalizeUtc(DateTime timestamp) =>
+        PaymentTimestamps.NormalizeUtc(timestamp);
 }

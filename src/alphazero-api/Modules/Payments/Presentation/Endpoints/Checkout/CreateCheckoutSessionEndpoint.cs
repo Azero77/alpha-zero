@@ -72,7 +72,7 @@ public sealed class CreateCheckoutSessionEndpoint(PaymentsModule module, ITenant
             session.ProductId,
             session.PriceId,
             session.ProviderCurrencyRouteId,
-            session.Status.ToString(),
+            session.Status,
             session.ExternalCheckoutId,
             session.CreatedAt,
             hosted.HostedUrl,

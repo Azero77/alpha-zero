@@ -1,124 +1,117 @@
-using System.Text.Json;
-using AlphaZero.Modules.Payments.Application.Checkout;
 using AlphaZero.Modules.Payments.Application.Providers;
 using AlphaZero.Modules.Payments.Application.Reconciliation;
 using AlphaZero.Modules.Payments.Application.Webhooks;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Shared.Domain;
 using ErrorOr;
-using MediatR;
 using Microsoft.Extensions.Logging;
 
 namespace AlphaZero.Modules.Payments.Infrastructure.Providers.ShamCash;
-
-public sealed record ShamCashTransactionsSyncResult(
-    DateTime SyncedUntilUtc,
-    int TransactionsChecked,
-    int AppliedCount,
-    int DuplicateCount,
-    IReadOnlyList<NewReconciliationFinding> Findings);
-
-public sealed record ShamCashStaleInvoicesResult(
-    int CheckedCount,
-    int ExpiredCount,
-    int CapturedCount,
-    int UnappliedCount,
-    IReadOnlyList<NewReconciliationFinding> Findings);
-
-public sealed record ShamCashHealthProbeResult(
-    IReadOnlyList<NewReconciliationFinding> Findings,
-    bool AccountHealthy,
-    bool BalancesChecked);
 
 public sealed class ShamCashReconciler(
     ShamCashApiClient apiClient,
     ShamCashEventNormalizer normalizer,
     IShamCashSessionLookup sessionLookup,
     IReconciliationStore reconciliationStore,
-    ISender sender,
     ShamCashOptions options,
     IClock clock,
     ILogger<ShamCashReconciler> logger) : IProviderReconciler, IProviderSyncRunner
 {
     public string ProviderName => "sham-cash";
 
-    public async Task<ErrorOr<DateTime?>> SyncTransactionsTickAsync(
+    public async Task<ErrorOr<ProviderSyncTickOutcome>> ExecuteSyncTickAsync(
         Guid providerAccountId,
         DateTime? inMemoryWatermarkUtc,
+        bool syncTransactions,
+        bool checkStaleInvoices,
+        bool probeHealthAndBalances,
         CancellationToken cancellationToken)
     {
         var account = await ResolveActiveOrDegradedAccountAsync(providerAccountId, cancellationToken);
         if (account is null)
-            return ErrorOrFactory.From<DateTime?>(inMemoryWatermarkUtc);
-
-        var utcNow = EnsureUtc(clock.Now);
-        var watermark = inMemoryWatermarkUtc ?? await reconciliationStore.GetLastSyncedUntilAsync(providerAccountId, cancellationToken);
-        var startAtUtc = ShamCashHealthEvaluator.ComputeTransactionsStartAtUtc(
-            watermark,
-            maxOccurredAtUtc: null,
-            utcNow,
-            options.TransactionsOverlapWindow,
-            options.InitialTransactionsLookback);
-
-        var result = await SyncTransactionsAsync(account, startAtUtc, persistOnAnomaly: true, cancellationToken);
-        if (result.IsError)
-            return result.Errors;
-
-        return result.Value.SyncedUntilUtc;
-    }
-
-    public async Task<ErrorOr<Success>> CheckStaleInvoicesTickAsync(
-        Guid providerAccountId,
-        CancellationToken cancellationToken)
-    {
-        var account = await ResolveActiveOrDegradedAccountAsync(providerAccountId, cancellationToken);
-        if (account is null)
-            return Result.Success;
-
-        var result = await CheckStalePendingInvoicesAsync(account, cancellationToken);
-        if (result.IsError)
-            return result.Errors;
-
-        if (result.Value.Findings.Count > 0)
         {
-            await ApplyHealthTransitionAsync(
-                account,
-                result.Value.Findings,
-                ReconciliationRunKind.StaleSessions,
-                persistFindingsHere: true,
-                "ShamCashSyncWorker",
-                cancellationToken);
+            return new ProviderSyncTickOutcome(
+                inMemoryWatermarkUtc,
+                [],
+                [],
+                [],
+                null,
+                ProviderAccountHealthAction.None,
+                ReconciliationRunKind.ProviderHealth,
+                RateLimited: false);
         }
 
-        return Result.Success;
-    }
+        var utcNow = PaymentTimestamps.NormalizeUtc(clock.Now);
+        var findings = new List<NewReconciliationFinding>();
+        var discoveredActions = new List<NormalizedWebhookAction>();
+        var staleExpiredSessionIds = new List<Guid>();
+        DateTime? updatedWatermark = inMemoryWatermarkUtc;
+        IReadOnlyList<ObservedProviderBalance>? observedBalances = null;
+        var upstreamFailed = false;
+        var rateLimited = false;
+        var anomalyKind = ReconciliationRunKind.ProviderHealth;
 
-    public async Task<ErrorOr<Success>> ProbeHealthAndBalancesTickAsync(
-        Guid providerAccountId,
-        CancellationToken cancellationToken)
-    {
-        var account = await ResolveActiveOrDegradedAccountAsync(providerAccountId, cancellationToken);
-        if (account is null)
-            return Result.Success;
+        if (syncTransactions)
+        {
+            var watermark = inMemoryWatermarkUtc ?? await reconciliationStore.GetLastSyncedUntilAsync(providerAccountId, cancellationToken);
+            var startAtUtc = ShamCashHealthEvaluator.ComputeTransactionsStartAtUtc(
+                watermark,
+                maxOccurredAtUtc: null,
+                utcNow,
+                options.TransactionsOverlapWindow,
+                options.InitialTransactionsLookback);
 
-        var result = await ProbeHealthAndBalancesAsync(
-            account,
-            checkBalances: true,
-            persistOnAnomaly: true,
-            cancellationToken);
-        return result.IsError ? result.Errors : Result.Success;
-    }
+            var txSync = await FetchTransactionsAsync(account, startAtUtc, utcNow, cancellationToken);
+            findings.AddRange(txSync.Findings);
+            discoveredActions.AddRange(txSync.DiscoveredActions);
+            upstreamFailed |= txSync.UpstreamFailed;
+            rateLimited |= txSync.RateLimited;
 
-    private async Task<ShamCashAccountSnapshot?> ResolveActiveOrDegradedAccountAsync(
-        Guid providerAccountId,
-        CancellationToken cancellationToken)
-    {
-        var accounts = await sessionLookup.GetShamCashAccountsAsync(cancellationToken);
-        var account = accounts.SingleOrDefault(a => a.ProviderAccountId == providerAccountId);
-        return account is not null && account.Status != ProviderAccountStatus.Disabled
-            ? account
-            : null;
+            if (!txSync.UpstreamFailed && txSync.SyncedUntilUtc is { } nextWatermark)
+                updatedWatermark = nextWatermark;
+
+            if (txSync.Findings.Count > 0)
+                anomalyKind = ReconciliationRunKind.LedgerVsProvider;
+        }
+
+        if (checkStaleInvoices)
+        {
+            var stale = await CheckStalePendingInvoicesAsync(account, utcNow, cancellationToken);
+            findings.AddRange(stale.Findings);
+            discoveredActions.AddRange(stale.DiscoveredActions);
+            staleExpiredSessionIds.AddRange(stale.StaleExpiredSessionIds);
+            upstreamFailed |= stale.UpstreamFailed;
+            rateLimited |= stale.RateLimited;
+
+            if (stale.Findings.Count > 0)
+                anomalyKind = ReconciliationRunKind.StaleSessions;
+        }
+
+        if (probeHealthAndBalances)
+        {
+            var probe = await ProbeHealthAndBalancesAsync(account, checkBalances: true, utcNow, cancellationToken);
+            findings.AddRange(probe.Findings);
+            observedBalances = probe.ObservedBalances;
+            upstreamFailed |= probe.UpstreamFailed;
+            rateLimited |= probe.RateLimited;
+
+            if (probe.Findings.Count > 0)
+                anomalyKind = ReconciliationRunKind.LedgerVsProvider;
+        }
+
+        var healthAction = ResolveHealthAction(account.Status, findings, upstreamFailed);
+
+        return new ProviderSyncTickOutcome(
+            updatedWatermark,
+            discoveredActions,
+            staleExpiredSessionIds,
+            findings,
+            observedBalances,
+            healthAction,
+            anomalyKind,
+            rateLimited);
     }
 
     public async Task<ErrorOr<ProviderReconciliationOutcome>> ReconcileAsync(
@@ -142,29 +135,27 @@ public sealed class ShamCashReconciler(
                 $"ShamCash Provider Account '{providerAccountId}' is Disabled.");
         }
 
-        var utcNow = EnsureUtc(clock.Now);
-        var findings = new List<NewReconciliationFinding>();
+        var utcNow = PaymentTimestamps.NormalizeUtc(clock.Now);
 
         if (kind == ReconciliationRunKind.ProviderHealth)
         {
-            var probe = await ProbeHealthAndBalancesAsync(
-                account,
-                checkBalances: false,
-                persistOnAnomaly: false,
-                cancellationToken);
-            if (probe.IsError)
-                return probe.Errors;
+            var probe = await ProbeHealthAndBalancesAsync(account, checkBalances: false, utcNow, cancellationToken);
+            var status = probe.UpstreamFailed ? ReconciliationRunStatus.Failed : ReconciliationRunStatus.Completed;
+            var healthAction = ResolveHealthAction(account.Status, probe.Findings, probe.UpstreamFailed);
 
-            findings.AddRange(probe.Value.Findings);
-            await ApplyHealthTransitionAsync(account, findings, kind, persistFindingsHere: false, "ReconciliationRun", cancellationToken);
-
-            var countsJson = JsonSerializer.Serialize(new
-            {
-                accountHealthy = probe.Value.AccountHealthy,
-                findingsCount = findings.Count
-            });
-
-            return new ProviderReconciliationOutcome(ReconciliationRunStatus.Completed, countsJson, findings);
+            return new ProviderReconciliationOutcome(
+                status,
+                probe.Findings,
+                [],
+                [],
+                healthAction,
+                SyncedUntilUtc: null,
+                ObservedBalances: null,
+                TransactionsChecked: 0,
+                StaleInvoicesChecked: 0,
+                AccountHealthy: probe.AccountHealthy,
+                BalancesChecked: false,
+                RateLimited: probe.RateLimited);
         }
 
         var lastSyncedUntil = await reconciliationStore.GetLastSyncedUntilAsync(providerAccountId, cancellationToken);
@@ -175,63 +166,66 @@ public sealed class ShamCashReconciler(
             options.TransactionsOverlapWindow,
             options.InitialTransactionsLookback);
 
-        var txSync = await SyncTransactionsAsync(
-            account,
-            startAtUtc,
-            persistOnAnomaly: false,
-            cancellationToken);
-        if (txSync.IsError)
-            return txSync.Errors;
+        var txSync = await FetchTransactionsAsync(account, startAtUtc, utcNow, cancellationToken);
+        var staleCheck = await CheckStalePendingInvoicesAsync(account, utcNow, cancellationToken);
+        var healthAndBalance = await ProbeHealthAndBalancesAsync(account, checkBalances: true, utcNow, cancellationToken);
 
-        findings.AddRange(txSync.Value.Findings);
+        var findings = new List<NewReconciliationFinding>(
+            txSync.Findings.Count + staleCheck.Findings.Count + healthAndBalance.Findings.Count);
+        findings.AddRange(txSync.Findings);
+        findings.AddRange(staleCheck.Findings);
+        findings.AddRange(healthAndBalance.Findings);
 
-        var staleCheck = await CheckStalePendingInvoicesAsync(account, cancellationToken);
-        if (staleCheck.IsError)
-            return staleCheck.Errors;
+        var discoveredActions = new List<NormalizedWebhookAction>(
+            txSync.DiscoveredActions.Count + staleCheck.DiscoveredActions.Count);
+        discoveredActions.AddRange(txSync.DiscoveredActions);
+        discoveredActions.AddRange(staleCheck.DiscoveredActions);
 
-        findings.AddRange(staleCheck.Value.Findings);
+        var upstreamFailed = txSync.UpstreamFailed || staleCheck.UpstreamFailed || healthAndBalance.UpstreamFailed;
+        var rateLimited = txSync.RateLimited || staleCheck.RateLimited || healthAndBalance.RateLimited;
+        var runStatus = upstreamFailed ? ReconciliationRunStatus.Failed : ReconciliationRunStatus.Completed;
+        var syncedUntilUtc = upstreamFailed ? (DateTime?)null : txSync.SyncedUntilUtc;
+        var runHealthAction = ResolveHealthAction(account.Status, findings, upstreamFailed);
 
-        var healthAndBalance = await ProbeHealthAndBalancesAsync(
-            account,
-            checkBalances: true,
-            persistOnAnomaly: false,
-            cancellationToken);
-        if (healthAndBalance.IsError)
-            return healthAndBalance.Errors;
-
-        findings.AddRange(healthAndBalance.Value.Findings);
-        await ApplyHealthTransitionAsync(account, findings, ReconciliationRunKind.LedgerVsProvider, persistFindingsHere: false, "ReconciliationRun", cancellationToken);
-
-        var ledgerCountsJson = JsonSerializer.Serialize(new
-        {
-            syncedUntil = txSync.Value.SyncedUntilUtc.ToString("O"),
-            transactionsChecked = txSync.Value.TransactionsChecked,
-            appliedCount = txSync.Value.AppliedCount,
-            duplicateCount = txSync.Value.DuplicateCount,
-            staleInvoicesChecked = staleCheck.Value.CheckedCount,
-            expiredSessions = staleCheck.Value.ExpiredCount,
-            capturedPayments = staleCheck.Value.CapturedCount,
-            unappliedPayments = staleCheck.Value.UnappliedCount,
-            balancesChecked = healthAndBalance.Value.BalancesChecked,
-            findingsCount = findings.Count
-        });
-
-        return new ProviderReconciliationOutcome(ReconciliationRunStatus.Completed, ledgerCountsJson, findings);
+        return new ProviderReconciliationOutcome(
+            runStatus,
+            findings,
+            discoveredActions,
+            staleCheck.StaleExpiredSessionIds,
+            runHealthAction,
+            syncedUntilUtc,
+            healthAndBalance.ObservedBalances,
+            txSync.TransactionsChecked,
+            staleCheck.CheckedCount,
+            healthAndBalance.AccountHealthy,
+            healthAndBalance.BalancesChecked,
+            rateLimited);
     }
 
-    public async Task<ErrorOr<ShamCashTransactionsSyncResult>> SyncTransactionsAsync(
-        ShamCashAccountSnapshot account,
-        DateTime startAtUtc,
-        bool persistOnAnomaly,
+    private async Task<ShamCashAccountSnapshot?> ResolveActiveOrDegradedAccountAsync(
+        Guid providerAccountId,
         CancellationToken cancellationToken)
     {
-        var utcNow = EnsureUtc(clock.Now);
+        var accounts = await sessionLookup.GetShamCashAccountsAsync(cancellationToken);
+        var account = accounts.SingleOrDefault(a => a.ProviderAccountId == providerAccountId);
+        return account is not null && account.Status != ProviderAccountStatus.Disabled
+            ? account
+            : null;
+    }
+
+    private async Task<TransactionsFetchResult> FetchTransactionsAsync(
+        ShamCashAccountSnapshot account,
+        DateTime startAtUtc,
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
         var findings = new List<NewReconciliationFinding>();
+        var actions = new List<NormalizedWebhookAction>();
 
         var txResult = await apiClient.GetTransactionsAsync(
             account.CredentialSecretName,
             account.ExternalAccountId,
-            EnsureUtc(startAtUtc),
+            PaymentTimestamps.NormalizeUtc(startAtUtc),
             endAtUtc: null,
             coinId: null,
             limit: options.TransactionsPageLimit,
@@ -240,42 +234,26 @@ public sealed class ShamCashReconciler(
         if (txResult.IsError)
         {
             var err = txResult.FirstError;
-            if (err.Code == "ShamCash.RateLimited")
+            var isRateLimited = err.Code == "ShamCash.RateLimited";
+            if (isRateLimited)
             {
                 logger.LogInformation(
                     "ShamCash /transactions sync deferred due to rate limit/cooldown for account {ExternalAccountId}.",
                     account.ExternalAccountId);
-                return new ShamCashTransactionsSyncResult(EnsureUtc(startAtUtc), 0, 0, 0, findings);
             }
 
-            var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(err.Code, err.Description);
-            if (healthFinding is not null)
-            {
-                findings.Add(new NewReconciliationFinding(
-                    healthFinding.Severity,
-                    healthFinding.Kind,
-                    account.ProviderAccountId,
-                    healthFinding.Detail));
-
-                if (persistOnAnomaly)
-                {
-                    await ApplyHealthTransitionAsync(
-                        account, findings, ReconciliationRunKind.ProviderHealth, persistFindingsHere: true, "ShamCashSyncWorker", cancellationToken);
-                }
-
-                return new ShamCashTransactionsSyncResult(EnsureUtc(startAtUtc), 0, 0, 0, findings);
-            }
-
-            return txResult.Errors;
+            findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "TransactionsSyncFailed", err));
+            return new TransactionsFetchResult(null, 0, actions, findings, UpstreamFailed: true, RateLimited: isRateLimited);
         }
 
         var transactions = txResult.Value.Transactions;
-        var actions = new List<NormalizedWebhookAction>(transactions.Count);
         DateTime? maxOccurredAt = null;
+        var upstreamFailed = false;
+        var rateLimited = false;
 
         foreach (var tx in transactions)
         {
-            var occurredAtUtc = EnsureUtc(tx.OccurredAt.UtcDateTime);
+            var occurredAtUtc = PaymentTimestamps.NormalizeUtc(tx.OccurredAt);
             if (maxOccurredAt is null || occurredAtUtc > maxOccurredAt.Value)
                 maxOccurredAt = occurredAtUtc;
 
@@ -295,9 +273,18 @@ public sealed class ShamCashReconciler(
             if (normalized.IsError)
             {
                 var normErr = normalized.FirstError;
+                if (normErr.Code == "ShamCash.RateLimited")
+                {
+                    rateLimited = true;
+                    upstreamFailed = true;
+                    findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "TransactionsSyncRateLimited", normErr));
+                    break;
+                }
+
                 var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(normErr.Code, normErr.Description);
                 if (healthFinding is not null)
                 {
+                    upstreamFailed = true;
                     findings.Add(new NewReconciliationFinding(
                         healthFinding.Severity,
                         healthFinding.Kind,
@@ -306,8 +293,8 @@ public sealed class ShamCashReconciler(
                     continue;
                 }
 
-                if (normErr.Code == "ShamCash.RateLimited")
-                    break;
+                if (IsTransientOrContractUpstreamError(normErr.Code))
+                    upstreamFailed = true;
 
                 findings.Add(new NewReconciliationFinding(
                     ReconciliationFindingSeverity.Warning,
@@ -321,41 +308,15 @@ public sealed class ShamCashReconciler(
                 actions.Add(normalized.Value);
         }
 
-        var appliedCount = 0;
-        var duplicateCount = 0;
-        if (actions.Count > 0)
-        {
-            var applyResult = await sender.Send(new ApplyNormalizedProviderActions(actions), cancellationToken);
-            if (applyResult.IsError)
-            {
-                findings.Add(new NewReconciliationFinding(
-                    ReconciliationFindingSeverity.Warning,
-                    "TransactionIngestionFailed",
-                    account.ProviderAccountId,
-                    string.Join("; ", applyResult.Errors.Select(e => $"{e.Code}: {e.Description}"))));
-            }
-            else
-            {
-                appliedCount = applyResult.Value.AppliedCount;
-                duplicateCount = applyResult.Value.DuplicateCount;
-            }
-        }
-
-        if (persistOnAnomaly && findings.Count > 0)
-        {
-            await ApplyHealthTransitionAsync(
-                account, findings, ReconciliationRunKind.LedgerVsProvider, persistFindingsHere: true, "ShamCashSyncWorker", cancellationToken);
-        }
-
-        var syncedUntil = maxOccurredAt ?? utcNow;
-        return new ShamCashTransactionsSyncResult(syncedUntil, transactions.Count, appliedCount, duplicateCount, findings);
+        var syncedUntil = upstreamFailed ? (DateTime?)null : (maxOccurredAt ?? utcNow);
+        return new TransactionsFetchResult(syncedUntil, transactions.Count, actions, findings, upstreamFailed, rateLimited);
     }
 
-    public async Task<ErrorOr<ShamCashStaleInvoicesResult>> CheckStalePendingInvoicesAsync(
+    private async Task<StaleInvoicesFetchResult> CheckStalePendingInvoicesAsync(
         ShamCashAccountSnapshot account,
+        DateTime utcNow,
         CancellationToken cancellationToken)
     {
-        var utcNow = EnsureUtc(clock.Now);
         var cutoff = utcNow.Subtract(options.StalePendingInvoiceAge);
         var staleSessions = await sessionLookup.FindStalePendingSessionsAsync(
             account.ProviderAccountId,
@@ -364,10 +325,11 @@ public sealed class ShamCashReconciler(
             cancellationToken);
 
         var checkedCount = 0;
-        var expiredCount = 0;
-        var capturedCount = 0;
-        var unappliedCount = 0;
+        var expiredSessionIds = new List<Guid>();
+        var discoveredActions = new List<NormalizedWebhookAction>();
         var findings = new List<NewReconciliationFinding>();
+        var upstreamFailed = false;
+        var rateLimited = false;
 
         foreach (var session in staleSessions)
         {
@@ -384,11 +346,17 @@ public sealed class ShamCashReconciler(
             {
                 var err = invoiceResult.FirstError;
                 if (err.Code == "ShamCash.RateLimited")
+                {
+                    rateLimited = true;
+                    upstreamFailed = true;
+                    findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "StaleInvoiceRateLimited", err));
                     break;
+                }
 
                 var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(err.Code, err.Description);
                 if (healthFinding is not null)
                 {
+                    upstreamFailed = true;
                     findings.Add(new NewReconciliationFinding(
                         healthFinding.Severity,
                         healthFinding.Kind,
@@ -396,6 +364,9 @@ public sealed class ShamCashReconciler(
                         healthFinding.Detail));
                     break;
                 }
+
+                if (IsTransientOrContractUpstreamError(err.Code))
+                    upstreamFailed = true;
 
                 findings.Add(new NewReconciliationFinding(
                     ReconciliationFindingSeverity.Warning,
@@ -412,69 +383,36 @@ public sealed class ShamCashReconciler(
             switch (action)
             {
                 case NormalizedWebhookAction.CheckoutExpired:
-                    var expireResult = await sender.Send(new ExpireCheckoutSession(session.SessionId), cancellationToken);
-                    if (expireResult.IsError)
-                    {
-                        findings.Add(new NewReconciliationFinding(
-                            ReconciliationFindingSeverity.Warning,
-                            "StaleSessionExpireFailed",
-                            session.SessionId,
-                            string.Join("; ", expireResult.Errors.Select(e => e.Description))));
-                    }
-                    else
-                    {
-                        expiredCount++;
-                    }
+                    expiredSessionIds.Add(session.SessionId);
                     break;
-
                 case NormalizedWebhookAction.ExactCapture:
-                    var captureResult = await sender.Send(new ApplyNormalizedProviderActions([action]), cancellationToken);
-                    if (captureResult.IsError)
-                    {
-                        findings.Add(new NewReconciliationFinding(
-                            ReconciliationFindingSeverity.Warning,
-                            "StaleSessionCaptureFailed",
-                            session.SessionId,
-                            string.Join("; ", captureResult.Errors.Select(e => e.Description))));
-                    }
-                    else if (captureResult.Value.AppliedCount > 0)
-                    {
-                        capturedCount++;
-                    }
-                    break;
-
                 case NormalizedWebhookAction.UnappliedReceipt:
-                    var unappliedResult = await sender.Send(new ApplyNormalizedProviderActions([action]), cancellationToken);
-                    if (unappliedResult.IsError)
-                    {
-                        findings.Add(new NewReconciliationFinding(
-                            ReconciliationFindingSeverity.Warning,
-                            "StaleSessionUnappliedFailed",
-                            session.SessionId,
-                            string.Join("; ", unappliedResult.Errors.Select(e => e.Description))));
-                    }
-                    else if (unappliedResult.Value.AppliedCount > 0)
-                    {
-                        unappliedCount++;
-                    }
+                    discoveredActions.Add(action);
                     break;
             }
         }
 
-        return new ShamCashStaleInvoicesResult(checkedCount, expiredCount, capturedCount, unappliedCount, findings);
+        return new StaleInvoicesFetchResult(
+            checkedCount,
+            expiredSessionIds,
+            discoveredActions,
+            findings,
+            upstreamFailed,
+            rateLimited);
     }
 
-    public async Task<ErrorOr<ShamCashHealthProbeResult>> ProbeHealthAndBalancesAsync(
+    private async Task<HealthProbeFetchResult> ProbeHealthAndBalancesAsync(
         ShamCashAccountSnapshot account,
         bool checkBalances,
-        bool persistOnAnomaly,
+        DateTime utcNow,
         CancellationToken cancellationToken)
     {
-        var utcNow = EnsureUtc(clock.Now);
         var findings = new List<NewReconciliationFinding>();
         var accountHealthy = true;
         var balancesChecked = false;
         var rateLimited = false;
+        var upstreamFailed = false;
+        IReadOnlyList<ObservedProviderBalance>? observedBalances = null;
 
         var accountResult = await apiClient.GetAccountAsync(
             account.CredentialSecretName,
@@ -484,17 +422,16 @@ public sealed class ShamCashReconciler(
         if (accountResult.IsError)
         {
             var err = accountResult.FirstError;
+            upstreamFailed = true;
             if (err.Code == "ShamCash.RateLimited")
             {
                 rateLimited = true;
+                findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "ProviderAccountRateLimited", err));
             }
             else
             {
                 accountHealthy = false;
-                var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(err.Code, err.Description);
-                findings.Add(healthFinding is not null
-                    ? new NewReconciliationFinding(healthFinding.Severity, healthFinding.Kind, account.ProviderAccountId, healthFinding.Detail)
-                    : new NewReconciliationFinding(ReconciliationFindingSeverity.Warning, "ProviderAccountProbeFailed", account.ProviderAccountId, err.Description));
+                findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "ProviderAccountProbeFailed", err));
             }
         }
         else
@@ -516,7 +453,7 @@ public sealed class ShamCashReconciler(
             }
         }
 
-        if (checkBalances && !rateLimited && accountHealthy)
+        if (checkBalances && !rateLimited && !upstreamFailed && accountHealthy)
         {
             var balancesResult = await apiClient.GetBalancesAsync(
                 account.CredentialSecretName,
@@ -526,115 +463,109 @@ public sealed class ShamCashReconciler(
             if (balancesResult.IsError)
             {
                 var err = balancesResult.FirstError;
-                if (err.Code != "ShamCash.RateLimited")
+                upstreamFailed = true;
+                if (err.Code == "ShamCash.RateLimited")
                 {
-                    var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(err.Code, err.Description);
-                    findings.Add(healthFinding is not null
-                        ? new NewReconciliationFinding(healthFinding.Severity, healthFinding.Kind, account.ProviderAccountId, healthFinding.Detail)
-                        : new NewReconciliationFinding(ReconciliationFindingSeverity.Warning, "BalanceProbeFailed", account.ProviderAccountId, err.Description));
+                    rateLimited = true;
+                    findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "BalanceProbeRateLimited", err));
+                }
+                else
+                {
+                    findings.Add(MapUpstreamErrorFinding(account.ProviderAccountId, "BalanceProbeFailed", err));
                 }
             }
             else
             {
                 balancesChecked = true;
-                var ledgerBalances = await reconciliationStore.GetLedgerProviderAssetBalancesAsync(
-                    account.ProviderAccountId, cancellationToken);
-
                 var providerItems = balancesResult.Value.Balances
                     .Where(b => b.Currency is not null && !string.IsNullOrWhiteSpace(b.Currency.Code))
-                    .ToDictionary(b => b.Currency.Code, StringComparer.OrdinalIgnoreCase);
+                    .GroupBy(b => b.Currency!.Code.ToUpperInvariant(), StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
                 var currencies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (account.EnabledCurrencies is not null)
                 {
                     foreach (var c in account.EnabledCurrencies)
-                        currencies.Add(c);
+                        currencies.Add(c.ToUpperInvariant());
                 }
 
-                foreach (var c in ledgerBalances.Keys)
-                    currencies.Add(c);
                 foreach (var c in providerItems.Keys)
-                    currencies.Add(c);
+                    currencies.Add(c.ToUpperInvariant());
 
-                foreach (var currency in currencies)
-                {
-                    var ledgerBalance = ledgerBalances.TryGetValue(currency.ToUpperInvariant(), out var lb) ? lb : 0m;
-                    var hasProviderItem = providerItems.TryGetValue(currency, out var item);
-                    var available = hasProviderItem ? item!.EffectiveAvailable : 0m;
-                    var blocked = hasProviderItem ? (item!.Blocked ?? 0m) : 0m;
-
-                    var drift = ShamCashHealthEvaluator.EvaluateBalanceDrift(
-                        currency.ToUpperInvariant(),
-                        ledgerBalance,
-                        available,
-                        blocked);
-
-                    if (drift is not null)
-                    {
-                        findings.Add(new NewReconciliationFinding(
-                            drift.Severity,
-                            drift.Kind,
-                            account.ProviderAccountId,
-                            drift.Detail));
-                    }
-                }
+                observedBalances = currencies
+                    .Select(c => providerItems.TryGetValue(c, out var item)
+                        ? new ObservedProviderBalance(c, item.EffectiveAvailable, item.Blocked ?? 0m)
+                        : new ObservedProviderBalance(c, 0m, 0m))
+                    .ToArray();
             }
         }
 
-        if (persistOnAnomaly && !rateLimited)
-        {
-            await ApplyHealthTransitionAsync(
-                account,
-                findings,
-                checkBalances ? ReconciliationRunKind.LedgerVsProvider : ReconciliationRunKind.ProviderHealth,
-                persistFindingsHere: true,
-                "ShamCashSyncWorker",
-                cancellationToken);
-        }
-
-        return new ShamCashHealthProbeResult(findings, accountHealthy && findings.All(f => f.Severity != ReconciliationFindingSeverity.Critical), balancesChecked);
+        var isHealthy = accountHealthy && findings.All(f => f.Severity != ReconciliationFindingSeverity.Critical);
+        return new HealthProbeFetchResult(findings, observedBalances, isHealthy, balancesChecked, upstreamFailed, rateLimited);
     }
 
-    private async Task ApplyHealthTransitionAsync(
-        ShamCashAccountSnapshot account,
-        IReadOnlyList<NewReconciliationFinding> findings,
-        ReconciliationRunKind runKind,
-        bool persistFindingsHere,
-        string triggeredBy,
-        CancellationToken cancellationToken)
+    private static NewReconciliationFinding MapUpstreamErrorFinding(
+        Guid providerAccountId,
+        string fallbackKind,
+        Error error)
     {
-        if (account.Status == ProviderAccountStatus.Disabled)
-            return;
-
-        var hasCritical = findings.Any(f => f.Severity == ReconciliationFindingSeverity.Critical);
-        if (hasCritical)
-        {
-            await sender.Send(new AutoDegradeProviderAccount(
-                account.ProviderAccountId,
-                persistFindingsHere ? findings : [],
-                runKind,
-                triggeredBy), cancellationToken);
-            return;
-        }
-
-        if (persistFindingsHere && findings.Count > 0)
-        {
-            await sender.Send(new RecordReconciliationAnomaly(
-                account.ProviderAccountId,
-                runKind,
-                triggeredBy,
-                findings), cancellationToken);
-            return;
-        }
-
-        if (account.Status == ProviderAccountStatus.Degraded)
-        {
-            await sender.Send(new TryRecoverProviderAccount(account.ProviderAccountId), cancellationToken);
-        }
+        var healthFinding = ShamCashHealthEvaluator.EvaluateUpstreamError(error.Code, error.Description);
+        return healthFinding is not null
+            ? new NewReconciliationFinding(healthFinding.Severity, healthFinding.Kind, providerAccountId, healthFinding.Detail)
+            : new NewReconciliationFinding(ReconciliationFindingSeverity.Warning, fallbackKind, providerAccountId, error.Description);
     }
 
-    private static DateTime EnsureUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
+    private static bool IsTransientOrContractUpstreamError(string code) =>
+        code is "ShamCash.RateLimited"
+            or "ShamCash.TransientUnavailable"
+            or "ShamCash.Timeout"
+            or "ShamCash.CircuitOpen"
+            or "ShamCash.AuthenticationFailed"
+            or "ShamCash.SHAMCASH_SESSION_EXPIRED"
+            or "ShamCash.SUBSCRIPTION_UNAVAILABLE"
+            or "ShamCash.PAID_SUBSCRIPTION_REQUIRED"
+            or "ShamCash.RECEIVER_ADDRESS_UNAVAILABLE"
+            or "ShamCash.InvalidResponse"
+            or "ShamCash.ProviderError";
+
+    private static ProviderAccountHealthAction ResolveHealthAction(
+        ProviderAccountStatus currentStatus,
+        IReadOnlyList<NewReconciliationFinding> findings,
+        bool upstreamFailed)
+    {
+        if (currentStatus == ProviderAccountStatus.Disabled)
+            return ProviderAccountHealthAction.None;
+
+        if (findings.Any(f => f.Severity == ReconciliationFindingSeverity.Critical))
+            return ProviderAccountHealthAction.AutoDegrade;
+
+        if (!upstreamFailed && findings.Count == 0 && currentStatus == ProviderAccountStatus.Degraded)
+            return ProviderAccountHealthAction.TryRecover;
+
+        return ProviderAccountHealthAction.None;
+    }
+
+    private sealed record TransactionsFetchResult(
+        DateTime? SyncedUntilUtc,
+        int TransactionsChecked,
+        IReadOnlyList<NormalizedWebhookAction> DiscoveredActions,
+        IReadOnlyList<NewReconciliationFinding> Findings,
+        bool UpstreamFailed,
+        bool RateLimited);
+
+    private sealed record StaleInvoicesFetchResult(
+        int CheckedCount,
+        IReadOnlyList<Guid> StaleExpiredSessionIds,
+        IReadOnlyList<NormalizedWebhookAction> DiscoveredActions,
+        IReadOnlyList<NewReconciliationFinding> Findings,
+        bool UpstreamFailed,
+        bool RateLimited);
+
+    private sealed record HealthProbeFetchResult(
+        IReadOnlyList<NewReconciliationFinding> Findings,
+        IReadOnlyList<ObservedProviderBalance>? ObservedBalances,
+        bool AccountHealthy,
+        bool BalancesChecked,
+        bool UpstreamFailed,
+        bool RateLimited);
 }

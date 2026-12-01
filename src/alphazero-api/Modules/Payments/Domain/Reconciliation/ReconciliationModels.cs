@@ -134,11 +134,6 @@ public static class ShamCashHealthEvaluator
     {
         var effectiveOverlap = overlapWindow > TimeSpan.Zero ? overlapWindow : TimeSpan.Zero;
         var anchor = lastSyncedUntilUtc ?? maxOccurredAtUtc ?? utcNow.Subtract(initialLookback);
-        return EnsureUtc(anchor).Subtract(effectiveOverlap);
+        return PaymentTimestamps.NormalizeUtc(anchor).Subtract(effectiveOverlap);
     }
-
-    private static DateTime EnsureUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
 }

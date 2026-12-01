@@ -1,9 +1,7 @@
 using AlphaZero.Modules.Payments.Application.Finance;
-using AlphaZero.Modules.Payments.Domain.Finance;
 using AlphaZero.Shared.Authorization;
 using AlphaZero.Shared.Domain;
 using AlphaZero.Shared.Presentation.Extensions;
-using ErrorOr;
 using FastEndpoints;
 using Microsoft.AspNetCore.Http;
 
@@ -40,34 +38,10 @@ public sealed class ListReviewCasesEndpoint(PaymentsModule module)
             return;
         }
 
-        PaymentReviewCaseStatus? status = null;
-        if (!string.IsNullOrWhiteSpace(req.Status))
-        {
-            if (!Enum.TryParse<PaymentReviewCaseStatus>(req.Status.Trim(), ignoreCase: true, out var parsedStatus))
-            {
-                await this.SendErrorResponseAsync(
-                    [Error.Validation("PaymentReviewCase.Status", "Invalid PaymentReviewCase status filter.")], ct);
-                return;
-            }
-            status = parsedStatus;
-        }
-
-        PaymentReviewCaseType? type = null;
-        if (!string.IsNullOrWhiteSpace(req.Type))
-        {
-            if (!Enum.TryParse<PaymentReviewCaseType>(req.Type.Trim(), ignoreCase: true, out var parsedType))
-            {
-                await this.SendErrorResponseAsync(
-                    [Error.Validation("PaymentReviewCase.Type", "Invalid PaymentReviewCase type filter.")], ct);
-                return;
-            }
-            type = parsedType;
-        }
-
         var result = await module.Send(new ListReviewCases(
             scope.Value,
-            status,
-            type,
+            req.Status,
+            req.Type,
             req.ProviderAccountId,
             req.Page,
             req.PageSize), ct);

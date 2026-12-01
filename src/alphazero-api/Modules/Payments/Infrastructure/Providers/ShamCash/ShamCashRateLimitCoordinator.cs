@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Threading.RateLimiting;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Shared.Domain;
 
 namespace AlphaZero.Modules.Payments.Infrastructure.Providers.ShamCash;
@@ -65,7 +66,7 @@ public sealed class ShamCashRateLimitCoordinator(ShamCashOptions options, IClock
             return;
 
         var effectiveDelay = retryAfter > TimeSpan.Zero ? retryAfter : TimeSpan.FromSeconds(5);
-        var until = NormalizeUtc(clock.Now).Add(effectiveDelay);
+        var until = PaymentTimestamps.NormalizeUtc(clock.Now).Add(effectiveDelay);
         var state = GetOrCreateState(accountId);
 
         lock (state.CooldownLock)
@@ -88,7 +89,7 @@ public sealed class ShamCashRateLimitCoordinator(ShamCashOptions options, IClock
 
     private TimeSpan? GetRemainingCooldown(AccountLimiterState state)
     {
-        var now = NormalizeUtc(clock.Now);
+        var now = PaymentTimestamps.NormalizeUtc(clock.Now);
         lock (state.CooldownLock)
         {
             if (state.RetryAfterUntil is null)
@@ -115,11 +116,6 @@ public sealed class ShamCashRateLimitCoordinator(ShamCashOptions options, IClock
                 QueueLimit = 0,
                 AutoReplenishment = true
             })));
-
-    private static DateTime NormalizeUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
 
     public void Dispose()
     {

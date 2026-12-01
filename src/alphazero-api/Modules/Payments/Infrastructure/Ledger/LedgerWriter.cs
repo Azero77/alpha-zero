@@ -2,6 +2,7 @@ namespace AlphaZero.Modules.Payments.Infrastructure.Ledger;
 
 using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Ledger;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Ledger;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -30,7 +31,7 @@ public sealed class LedgerWriter(AppDbContext context) : ILedgerWriter
             entry = new
             {
                 id = posting.Id,
-                effectiveAt = posting.EffectiveAt,
+                effectiveAt = posting.EffectiveAt is { } ea ? PaymentTimestamps.NormalizeUtc(ea) : (DateTime?)null,
                 type = posting.Type.ToString(),
                 tenantId = posting.TenantId,
                 providerAccountId = posting.ProviderAccountId,

@@ -66,7 +66,7 @@ public sealed class ReversePurchaseFromSupportEndpoint(PaymentsModule module)
             r.PurchaseId,
             r.OutgoingProviderTransactionId,
             r.LedgerEntryId,
-            r.PurchaseStatus.ToString(),
+            r.PurchaseStatus,
             r.AccessRevocationRequested,
             r.IsDuplicate), ct);
     }

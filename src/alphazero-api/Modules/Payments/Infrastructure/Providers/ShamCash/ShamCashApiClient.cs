@@ -144,29 +144,32 @@ public sealed class ShamCashApiClient(
                 return attemptResult.Errors;
 
             var response = attemptResult.Value;
+            ErrorOr<TData> parsed;
             try
             {
-                if (IsAuthFailure(response))
-                {
-                    response.Dispose();
-                    var refreshedToken = await secretResolver.ResolveAsync(
-                        credentialSecretName, bypassCache: true, cancellationToken);
-                    if (refreshedToken.IsError)
-                        return refreshedToken.Errors;
-
-                    var retryResult = await ExecuteHttpOnceAsync(buildRequest, refreshedToken.Value, cancellationToken);
-                    if (retryResult.IsError)
-                        return retryResult.Errors;
-
-                    response = retryResult.Value;
-                }
-
-                return await ParseResponseAsync<TData>(response, externalAccountId, cancellationToken);
+                parsed = await ParseResponseAsync<TData>(response, externalAccountId, cancellationToken);
             }
             finally
             {
                 response.Dispose();
             }
+
+            if (parsed.IsError && string.Equals(parsed.FirstError.Code, "ShamCash.AuthenticationFailed", StringComparison.Ordinal))
+            {
+                var refreshedToken = await secretResolver.ResolveAsync(
+                    credentialSecretName, bypassCache: true, cancellationToken);
+                if (refreshedToken.IsError)
+                    return refreshedToken.Errors;
+
+                var retryResult = await ExecuteHttpOnceAsync(buildRequest, refreshedToken.Value, cancellationToken);
+                if (retryResult.IsError)
+                    return retryResult.Errors;
+
+                using var retryResponse = retryResult.Value;
+                return await ParseResponseAsync<TData>(retryResponse, externalAccountId, cancellationToken);
+            }
+
+            return parsed;
         }
         finally
         {
@@ -218,21 +221,6 @@ public sealed class ShamCashApiClient(
     {
         var rawContent = await response.Content.ReadAsStringAsync(cancellationToken);
 
-        if (response.StatusCode == HttpStatusCode.TooManyRequests)
-        {
-            var retryAfter = ShamCashHttpClientExtensions.TryGetRetryAfterDelay(response, out var parsedDelay)
-                ? parsedDelay
-                : TimeSpan.FromSeconds(5);
-            rateLimits.RecordRetryAfter(externalAccountId, retryAfter);
-            return Error.Conflict("ShamCash.RateLimited", "ShamCash rate limit exceeded.");
-        }
-
-        if (IsAuthFailure(response))
-        {
-            return Error.Conflict("ShamCash.AuthenticationFailed",
-                "ShamCash authentication failed after credential refresh.");
-        }
-
         ShamCashEnvelope<TData>? envelope = null;
         if (!string.IsNullOrWhiteSpace(rawContent))
         {
@@ -243,6 +231,18 @@ public sealed class ShamCashApiClient(
             catch (JsonException ex)
             {
                 logger.LogWarning(ex, "ShamCash returned unparseable JSON ({StatusCode}).", (int)response.StatusCode);
+                if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    RecordRateLimitCooldown(response, externalAccountId);
+                    return Error.Conflict("ShamCash.RateLimited", "ShamCash rate limit exceeded.");
+                }
+
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    return Error.Conflict("ShamCash.AuthenticationFailed",
+                        "ShamCash authentication failed.");
+                }
+
                 if ((int)response.StatusCode >= 500)
                     return Error.Conflict("ShamCash.TransientUnavailable", "ShamCash upstream returned an invalid 5xx payload.");
                 return Error.Conflict("ShamCash.InvalidResponse", "ShamCash returned an invalid JSON payload.");
@@ -251,9 +251,31 @@ public sealed class ShamCashApiClient(
 
         if (envelope is null)
         {
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                RecordRateLimitCooldown(response, externalAccountId);
+                return Error.Conflict("ShamCash.RateLimited", "ShamCash rate limit exceeded.");
+            }
+
+            if (response.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                return Error.Conflict("ShamCash.AuthenticationFailed",
+                    "ShamCash authentication failed.");
+            }
+
             return (int)response.StatusCode >= 500
                 ? Error.Conflict("ShamCash.TransientUnavailable", "ShamCash upstream returned an empty error response.")
                 : Error.Conflict("ShamCash.InvalidResponse", "ShamCash returned an empty response.");
+        }
+
+        if (string.Equals(envelope.Code, "RATE_LIMIT_EXCEEDED", StringComparison.OrdinalIgnoreCase)
+            || response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            RecordRateLimitCooldown(response, externalAccountId);
+            var detail = string.IsNullOrWhiteSpace(envelope.Message)
+                ? "ShamCash rate limit exceeded."
+                : envelope.Message;
+            return Error.Conflict("ShamCash.RateLimited", detail);
         }
 
         if (string.Equals(envelope.Status, "error", StringComparison.OrdinalIgnoreCase) || !response.IsSuccessStatusCode)
@@ -269,6 +291,14 @@ public sealed class ShamCashApiClient(
         return envelope.Data;
     }
 
+    private void RecordRateLimitCooldown(HttpResponseMessage response, string externalAccountId)
+    {
+        var retryAfter = ShamCashHttpClientExtensions.TryGetRetryAfterDelay(response, out var parsedDelay)
+            ? parsedDelay
+            : TimeSpan.FromSeconds(5);
+        rateLimits.RecordRetryAfter(externalAccountId, retryAfter);
+    }
+
     private static Error MapProviderError(string? code, string? message, HttpStatusCode statusCode)
     {
         var detail = string.IsNullOrWhiteSpace(message)
@@ -282,17 +312,24 @@ public sealed class ShamCashApiClient(
             "IDEMPOTENCY_CONFLICT" => Error.Conflict("Checkout.ProviderContract.IdempotencyConflict", detail),
             "INVOICE_NOT_FOUND" => Error.NotFound("ShamCash.InvoiceNotFound", detail),
             "AUTH_INVALID" or "AUTH_MISSING" => Error.Conflict("ShamCash.AuthenticationFailed", detail),
+            "SHAMCASH_SESSION_EXPIRED" => Error.Conflict("ShamCash.SHAMCASH_SESSION_EXPIRED", detail),
+            "SUBSCRIPTION_UNAVAILABLE" => Error.Conflict("ShamCash.SUBSCRIPTION_UNAVAILABLE", detail),
+            "PAID_SUBSCRIPTION_REQUIRED" => Error.Conflict("ShamCash.PAID_SUBSCRIPTION_REQUIRED", detail),
+            "RECEIVER_ADDRESS_UNAVAILABLE" => Error.Conflict("ShamCash.RECEIVER_ADDRESS_UNAVAILABLE", detail),
             "RATE_LIMIT_EXCEEDED" => Error.Conflict("ShamCash.RateLimited", detail),
             "FETCH_FAILED" or "UPSTREAM_UNAVAILABLE" or "INTERNAL_ERROR" =>
                 Error.Conflict("ShamCash.TransientUnavailable", detail),
+            "FORBIDDEN" or "API_MANAGEMENT_DISABLED" or "NOT_FOUND" or "ACCOUNT_NOT_FOUND"
+                or "ADDRESS_NOT_FOUND" or "SENDER_ALREADY_AWAITED" or "INVOICE_VERIFICATION_CLOSED"
+                or "UNSAFE_WEBHOOK_DESTINATION" or "ACCOUNT_LOOKUP_UNAVAILABLE" =>
+                Error.Conflict($"ShamCash.{code}", detail),
+            _ when statusCode == HttpStatusCode.Unauthorized =>
+                Error.Conflict("ShamCash.AuthenticationFailed", detail),
             _ when (int)statusCode >= 500 => Error.Conflict("ShamCash.TransientUnavailable", detail),
             _ when !string.IsNullOrWhiteSpace(code) => Error.Conflict($"ShamCash.{code}", detail),
             _ => Error.Conflict("ShamCash.ProviderError", detail)
         };
     }
-
-    private static bool IsAuthFailure(HttpResponseMessage response) =>
-        response.StatusCode == HttpStatusCode.Unauthorized;
 
     private enum RateLimitScope
     {

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AlphaZero.Modules.Payments.Application.Reconciliation;
+using AlphaZero.Modules.Payments.Domain;
 using AlphaZero.Modules.Payments.Domain.Providers;
 using AlphaZero.Modules.Payments.Domain.Reconciliation;
 using AlphaZero.Modules.Payments.Infrastructure.Persistence.Generated.Entities;
@@ -45,7 +46,7 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
             Id = runId,
             ProviderAccountId = providerAccountId,
             Kind = kind.ToString(),
-            StartedAt = EnsureUtc(startedAt),
+            StartedAt = PaymentTimestamps.NormalizeUtc(startedAt),
             FinishedAt = null,
             Status = nameof(ReconciliationRunStatus.Running),
             Counts = null,
@@ -62,16 +63,23 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
         string? countsJson,
         CancellationToken cancellationToken)
     {
-        var run = await context.ReconciliationRuns
-            .SingleOrDefaultAsync(r => r.Id == runId, cancellationToken);
-        if (run is null)
-            return;
+        var running = nameof(ReconciliationRunStatus.Running);
+        var nextStatus = status.ToString();
+        var utcFinishedAt = PaymentTimestamps.NormalizeUtc(finishedAt);
 
-        run.Status = status.ToString();
-        run.FinishedAt = EnsureUtc(finishedAt);
-        run.Counts = countsJson;
+        var affected = await context.ReconciliationRuns
+            .Where(r => r.Id == runId && r.Status == running)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(r => r.Status, nextStatus)
+                .SetProperty(r => r.FinishedAt, utcFinishedAt)
+                .SetProperty(r => r.Counts, countsJson),
+                cancellationToken);
 
-        await context.SaveChangesAsync(cancellationToken);
+        if (affected != 1)
+        {
+            throw new InvalidOperationException(
+                $"ReconciliationRun {runId} transition from '{running}' to '{nextStatus}' affected {affected} rows.");
+        }
     }
 
     public async Task AddFindingsAsync(
@@ -108,7 +116,7 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
         DateTime now,
         CancellationToken cancellationToken)
     {
-        var utcNow = EnsureUtc(now);
+        var utcNow = PaymentTimestamps.NormalizeUtc(now);
         var runId = Guid.CreateVersion7();
 
         context.ReconciliationRuns.Add(new ReconciliationRunDataModel
@@ -182,7 +190,7 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
             .Where(t => t.ProviderAccountId == providerAccountId)
             .MaxAsync(t => (DateTime?)t.OccurredAt, cancellationToken);
 
-        return maxOccurred is { } dt ? EnsureUtc(dt) : null;
+        return maxOccurred is { } dt ? PaymentTimestamps.NormalizeUtc(dt) : null;
     }
 
     public async Task<IReadOnlyDictionary<string, decimal>> GetLedgerProviderAssetBalancesAsync(
@@ -316,31 +324,28 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
         DateTime resolvedAt,
         CancellationToken cancellationToken)
     {
-        var finding = await context.ReconciliationFindings
-            .Include(f => f.Run)
-            .SingleOrDefaultAsync(f => f.Id == findingId, cancellationToken);
+        var utcResolvedAt = PaymentTimestamps.NormalizeUtc(resolvedAt);
+        await context.ReconciliationFindings
+            .Where(f => f.Id == findingId && f.ResolvedAt == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(f => f.ResolvedAt, utcResolvedAt)
+                .SetProperty(f => f.ResolvedByUserId, resolvedByUserId),
+                cancellationToken);
 
-        if (finding is null)
-            return null;
-
-        if (finding.ResolvedAt is null)
-        {
-            finding.ResolvedAt = EnsureUtc(resolvedAt);
-            finding.ResolvedByUserId = resolvedByUserId;
-            await context.SaveChangesAsync(cancellationToken);
-        }
-
-        return new ReconciliationFindingDto(
-            finding.Id,
-            finding.RunId,
-            finding.Run.ProviderAccountId,
-            finding.Run.Kind,
-            finding.Severity,
-            finding.Kind,
-            finding.AggregateId,
-            finding.Detail,
-            finding.ResolvedAt,
-            finding.ResolvedByUserId);
+        return await context.ReconciliationFindings.AsNoTracking()
+            .Where(f => f.Id == findingId)
+            .Select(f => new ReconciliationFindingDto(
+                f.Id,
+                f.RunId,
+                f.Run.ProviderAccountId,
+                f.Run.Kind,
+                f.Severity,
+                f.Kind,
+                f.AggregateId,
+                f.Detail,
+                f.ResolvedAt,
+                f.ResolvedByUserId))
+            .SingleOrDefaultAsync(cancellationToken);
     }
 
     private static bool TryExtractSyncedUntil(string? countsJson, out DateTime syncedUntil)
@@ -360,7 +365,7 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
                 && prop.ValueKind == JsonValueKind.String
                 && DateTimeOffset.TryParse(prop.GetString(), out var parsed))
             {
-                syncedUntil = EnsureUtc(parsed.UtcDateTime);
+                syncedUntil = PaymentTimestamps.NormalizeUtc(parsed);
                 return true;
             }
         }
@@ -371,11 +376,6 @@ public sealed class ReconciliationStore(AppDbContext context) : IReconciliationS
 
         return false;
     }
-
-    private static DateTime EnsureUtc(DateTime value) =>
-        value.Kind == DateTimeKind.Unspecified
-            ? DateTime.SpecifyKind(value, DateTimeKind.Utc)
-            : value.ToUniversalTime();
 
     private static string Truncate(string value, int maxLength) =>
         value.Length <= maxLength ? value : value[..maxLength];
