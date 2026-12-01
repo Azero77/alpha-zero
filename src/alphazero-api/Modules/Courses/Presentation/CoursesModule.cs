@@ -1,6 +1,7 @@
 using AlphaZero.Modules.Courses.Infrastructure.Persistance;
 using AlphaZero.Modules.Courses.Infrastructure.Sagas.CourseRedemption;
 using AlphaZero.Modules.Courses.Infrastructure.Sagas.CourseRevocation;
+using AlphaZero.Modules.Courses.IntegrationEvents;
 using AlphaZero.Shared.Application;
 using Autofac;
 using Infrastructure;
@@ -59,5 +60,10 @@ public class CoursesModule : AppModule, ICoursesModule
 
         configuration.AddModuleConsumers<Infrastructure.Persistance.AppDbContext>(typeof(CoursesModule).Assembly);
         configuration.AddModuleConsumers<Infrastructure.Persistance.AppDbContext>(typeof(AlphaZero.Modules.Courses.Infrastructure.Consumers.AssessmentMetadataChangedConsumer).Assembly);
+
+        EndpointConvention.Map<EnrollFromSagaCommand>(new Uri("queue:enroll-from-saga"));
+        EndpointConvention.Map<AssignRoleFromSagaCommand>(new Uri("queue:assign-role-from-saga"));
+        EndpointConvention.Map<RevokeEnrollmentFromSagaCommand>(new Uri("queue:revoke-enrollment-from-saga"));
+        EndpointConvention.Map<RemoveRoleFromSagaCommand>(new Uri("queue:remove-role-from-saga"));
     }
 }

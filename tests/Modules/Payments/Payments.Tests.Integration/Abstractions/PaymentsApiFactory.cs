@@ -110,6 +110,10 @@ public class PaymentsApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
                 BaseAddress = _busBaseAddress
             });
 
+            // Ensure non-outbox modules (e.g., Courses) publish to the in-memory IBus rather than SQS in tests;
+            // PaymentsModule.RegisterPrivate still overrides IPublishEndpoint with its EF Outbox scoped provider.
+            services.AddScoped<MassTransit.IPublishEndpoint>(sp => sp.GetRequiredService<MassTransit.IBus>());
+
             if (RegisterFakeShamCashCheckout)
             {
                 services.RemoveAll<ICheckoutProvider>();
